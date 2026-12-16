@@ -115,14 +115,13 @@ with st.sidebar:
 
 
 # 4. Data Fetcher: Upstox
+# 4. Data Fetcher: Upstox
 @st.cache_data(ttl=86400)
 def get_upstox_instrument_map():
-    url = "https://" + "https://upstox.com"
+    url = "https://assets.upstox.com/market-quote/instruments/exchange/complete.csv.gz"
     df_inst = pd.read_csv(url, compression="gzip")
     eq_df = df_inst[df_inst["exchange"] == "NSE_EQ"]
     return dict(zip(eq_df["tradingsymbol"], eq_df["instrument_key"]))
-
-
 
 def fetch_upstox_data(token):
     symbol_map = get_upstox_instrument_map()
@@ -130,9 +129,10 @@ def fetch_upstox_data(token):
     stock_keys = [symbol_map[sym] for sym in symbol_to_sector if sym in symbol_map]
     index_keys = ["NSE_INDEX|Nifty 50", "NSE_INDEX|Nifty Bank"]
 
-    url = "https://upstox.com"
+    url = "https://api.upstox.com/v2/market-quote/quotes"
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
     resp = requests.get(url, headers=headers, params={"instrument_key": ",".join(index_keys + stock_keys)}, timeout=10)
+
 
     if resp.status_code != 200:
         return None, {}, f"Upstox API Error ({resp.status_code}): {resp.text}"
