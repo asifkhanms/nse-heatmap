@@ -382,7 +382,7 @@ elif df is not None and not df.empty:
     stock_row = filtered_df[filtered_df["Symbol"] == preview_symbol].iloc[0]
     st.info(
         f"**{preview_symbol}** ({stock_row['Sector']}) • "
-        open_val = stock_row["Today's Open"]"
+        open_val = stock_row["Today's Open"]
         f"**Live LTP:** ₹{stock_row['Live LTP']:,.2f} | "
         f"**Change vs Open:** {stock_row['Pts vs Open']:+.2f} pts ({stock_row['Chg vs Open (%)']:+.2f}%)"
     )
