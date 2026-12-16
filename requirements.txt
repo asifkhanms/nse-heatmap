@@ -1,5 +1,0 @@
-streamlit
-fyers-apiv3
-pandas
-plotly
-pytz
