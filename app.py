@@ -117,10 +117,11 @@ with st.sidebar:
 # 4. Data Fetcher: Upstox
 @st.cache_data(ttl=86400)
 def get_upstox_instrument_map():
-    url = "https://upstox.com"
-    df_inst = pd.read_json(url, compression="gzip")
-    eq_df = df_inst[df_inst["segment"] == "NSE_EQ"]
-    return dict(zip(eq_df["trading_symbol"], eq_df["instrument_key"]))
+    url = "https://" + "https://upstox.com"
+    df_inst = pd.read_csv(url, compression="gzip")
+    eq_df = df_inst[df_inst["exchange"] == "NSE_EQ"]
+    return dict(zip(eq_df["tradingsymbol"], eq_df["instrument_key"]))
+
 
 
 def fetch_upstox_data(token):
