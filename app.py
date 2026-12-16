@@ -380,12 +380,19 @@ elif df is not None and not df.empty:
 
     # Show selected stock's open vs LTP stats right above its chart
     stock_row = filtered_df[filtered_df["Symbol"] == preview_symbol].iloc[0]
+        # Show selected stock's open vs LTP stats right above its chart
+    stock_row = filtered_df[filtered_df["Symbol"] == preview_symbol].iloc[0]
+    open_val = stock_row["Today's Open"]
+    ltp_val = stock_row["Live LTP"]
+    pts_val = stock_row["Pts vs Open"]
+    pct_val = stock_row["Chg vs Open (%)"]
     st.info(
         f"**{preview_symbol}** ({stock_row['Sector']}) • "
-        open_val = stock_row["Today's Open"]
-        f"**Live LTP:** ₹{stock_row['Live LTP']:,.2f} | "
-        f"**Change vs Open:** {stock_row['Pts vs Open']:+.2f} pts ({stock_row['Chg vs Open (%)']:+.2f}%)"
+        f"**Today's Open:** ₹{open_val:,.2f} | "
+        f"**Live LTP:** ₹{ltp_val:,.2f} | "
+        f"**Change vs Open:** {pts_val:+.2f} pts ({pct_val:+.2f}%)"
     )
+
 
     render_tradingview_chart(preview_symbol, interval=tf_map[tf_label])
 
