@@ -116,7 +116,7 @@ def fetch_upstox_data(token):
     stock_keys = [symbol_map[sym] for sym in all_target_syms if sym in symbol_map]
     index_keys = ["NSE_INDEX|Nifty 50", "NSE_INDEX|Nifty Bank", "NSE_INDEX|Nifty 500"]
 
-        proto = "https://"
+    proto = "https://"
     host = "api." + "upstox.com"
     path = "/v2/market-quote/quotes"
     url = proto + host + path
