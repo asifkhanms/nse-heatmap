@@ -85,7 +85,7 @@ with st.sidebar:
 # 4. Cache Upstox Instrument Map & Nifty 500 Constituent List
 @st.cache_data(ttl=86400)
 def get_upstox_instrument_map():
-    url = "https://" + "https://upstox.com"
+    url = "https://upstox.com"
     df_inst = pd.read_csv(url, compression="gzip")
     eq_df = df_inst[df_inst["exchange"] == "NSE_EQ"]
     return dict(zip(eq_df["tradingsymbol"], eq_df["instrument_key"]))
@@ -93,7 +93,7 @@ def get_upstox_instrument_map():
 @st.cache_data(ttl=86400)
 def get_nifty500_symbols():
     try:
-        url = "https://" + "https://niftyindices.com"
+        url = "https://niftyindices.com"
         headers = {"User-Agent": "Mozilla/5.0"}
         resp = requests.get(url, headers=headers, timeout=10)
         if resp.status_code == 200:
@@ -112,7 +112,8 @@ def fetch_upstox_data(token):
     stock_keys = [symbol_map[sym] for sym in all_target_syms if sym in symbol_map]
     index_keys = ["NSE_INDEX|Nifty 50", "NSE_INDEX|Nifty Bank", "NSE_INDEX|Nifty 500"]
 
-    url = "https://" + "https://upstox.com"
+    url = "https://upstox.com"
+
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
 
     all_keys = index_keys + stock_keys
@@ -241,15 +242,16 @@ def fetch_fyers_data(app_id, access_token):
     return df_fno, indices_info, breadth, None
 
 # 7. Helper: Render Embedded TradingView Chart Preview
+
 def render_tradingview_chart(symbol, interval="5"):
     tv_symbol = f"NSE%3A{symbol.replace('-', '_')}"
-    tv_base = "https://" + "https://tradingview.com"
     iframe_url = (
-        f"{tv_base}?symbol={tv_symbol}"
+        f"https://tradingview.com{tv_symbol}"
         f"&interval={interval}&theme=dark&style=1&timezone=Asia%2FKolkata"
         f"&hide_side_toolbar=0&allow_symbol_change=1"
     )
     components.iframe(iframe_url, height=440)
+
 
 # 8. Execute Selected Broker Feed
 df, indices_info, breadth, error_msg = None, {}, {}, None
@@ -399,8 +401,9 @@ elif df is not None and not df.empty:
         st.link_button("📊 Open in Fyers", fyers_chart_url, use_container_width=True)
     with chart_ctrl4:
         st.write("")
-        tv_chart_url = "https://" + f"https://tradingview.com:{preview_symbol.replace('-', '_')}"
+        tv_chart_url = f"https://tradingview.com:{preview_symbol.replace('-', '_')}"
         st.link_button("🌐 TradingView", tv_chart_url, use_container_width=True)
+
 
     stock_row = filtered_df[filtered_df["Symbol"] == preview_symbol].iloc[0]
     open_val = stock_row["Today's Open"]
