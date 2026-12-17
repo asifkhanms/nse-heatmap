@@ -116,12 +116,16 @@ def fetch_upstox_data(token):
     stock_keys = [symbol_map[sym] for sym in all_target_syms if sym in symbol_map]
     index_keys = ["NSE_INDEX|Nifty 50", "NSE_INDEX|Nifty Bank", "NSE_INDEX|Nifty 500"]
 
-    proto = "https://"
+        proto = "https://"
     host = "api." + "upstox.com"
     path = "/v2/market-quote/quotes"
     url = proto + host + path
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
 
+    all_keys = index_keys + stock_keys
+    combined_data = {}
     for i in range(0, len(all_keys), 450):
+
         batch = all_keys[i:i + 450]
         resp = requests.get(url, headers=headers, params={"instrument_key": ",".join(batch)}, timeout=15)
         if resp.status_code != 200:
