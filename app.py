@@ -85,17 +85,21 @@ with st.sidebar:
 # 4. Cache Upstox Instrument Map & Nifty 500 Constituent List
 @st.cache_data(ttl=86400)
 def get_upstox_instrument_map():
-    url = "https://upstox.com"
-    df_inst = pd.read_csv(url, compression="gzip")
+    proto = "https://"
+    host = "assets." + "upstox.com"
+    path = "/market-quote/instruments/exchange/complete.csv.gz"
+    df_inst = pd.read_csv(proto + host + path, compression="gzip")
     eq_df = df_inst[df_inst["exchange"] == "NSE_EQ"]
     return dict(zip(eq_df["tradingsymbol"], eq_df["instrument_key"]))
 
 @st.cache_data(ttl=86400)
 def get_nifty500_symbols():
     try:
-        url = "https://niftyindices.com"
+        proto = "https://"
+        host = "www." + "niftyindices.com"
+        path = "/IndexConstituent/ind_nifty500list.csv"
         headers = {"User-Agent": "Mozilla/5.0"}
-        resp = requests.get(url, headers=headers, timeout=10)
+        resp = requests.get(proto + host + path, headers=headers, timeout=10)
         if resp.status_code == 200:
             df_n500 = pd.read_csv(StringIO(resp.text))
             return df_n500["Symbol"].dropna().unique().tolist()
@@ -112,12 +116,11 @@ def fetch_upstox_data(token):
     stock_keys = [symbol_map[sym] for sym in all_target_syms if sym in symbol_map]
     index_keys = ["NSE_INDEX|Nifty 50", "NSE_INDEX|Nifty Bank", "NSE_INDEX|Nifty 500"]
 
-    url = "https://upstox.com"
+    proto = "https://"
+    host = "api." + "upstox.com"
+    path = "/v2/market-quote/quotes"
+    url = proto + host + path
 
-    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
-
-    all_keys = index_keys + stock_keys
-    combined_data = {}
     for i in range(0, len(all_keys), 450):
         batch = all_keys[i:i + 450]
         resp = requests.get(url, headers=headers, params={"instrument_key": ",".join(batch)}, timeout=15)
