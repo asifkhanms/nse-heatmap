@@ -90,7 +90,7 @@ with st.sidebar:
 # 4. Cache Upstox Instrument Map & Nifty 500 Constituent List
 @st.cache_data(ttl=86400)
 def get_upstox_instrument_map():
-    url = "https://upstox.com"
+    url = "https://" + "https://upstox.com"
     df_inst = pd.read_csv(url, compression="gzip")
     eq_df = df_inst[df_inst["exchange"] == "NSE_EQ"]
     return dict(zip(eq_df["tradingsymbol"], eq_df["instrument_key"]))
@@ -98,7 +98,7 @@ def get_upstox_instrument_map():
 @st.cache_data(ttl=86400)
 def get_nifty500_symbols():
     try:
-        url = "https://niftyindices.com"
+        url = "https://" + "https://niftyindices.com"
         headers = {"User-Agent": "Mozilla/5.0"}
         resp = requests.get(url, headers=headers, timeout=10)
         if resp.status_code == 200:
@@ -117,7 +117,7 @@ def fetch_upstox_data(token):
     stock_keys = [symbol_map[sym] for sym in all_target_syms if sym in symbol_map]
     index_keys = ["NSE_INDEX|Nifty 50", "NSE_INDEX|Nifty Bank", "NSE_INDEX|Nifty 500"]
 
-    url = "https://upstox.com"
+    url = "https://" + "https://upstox.com"
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
 
     all_keys = index_keys + stock_keys
