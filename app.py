@@ -735,3 +735,268 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
         send_telegram_message(tg_bot_token, tg_chat_id, alert_msg)
 
     return df_log
+    # 10. Execute Selected Broker Feed
+df, df_cash, df_preopen, indices_info, breadth, error_msg = None, None, None, {}, {}, None
+
+if broker.startswith("Upstox"):
+    if not upstox_token:
+        st.warning("👈 Open the sidebar and enter your **Upstox Access / Analytics Token**.")
+    else:
+        with st.spinner("Fetching live Upstox F&O + Nifty 500 Cash quotes..."):
+            df, df_cash, df_preopen, indices_info, breadth, error_msg = fetch_upstox_data(upstox_token)
+else:
+    f_token = st.session_state.get("fyers_daily_token", "")
+    if not (fyers_app_id and f_token):
+        st.warning("👈 Open the sidebar and complete the **3-step Fyers Daily Login**.")
+    else:
+        with st.spinner("Fetching live Fyers F&O + Nifty 500 Cash quotes..."):
+            df, df_cash, df_preopen, indices_info, breadth, error_msg = fetch_fyers_data(fyers_app_id, f_token)
+
+# 11. Render Dashboard
+if error_msg:
+    st.error(error_msg)
+elif df is not None and not df.empty:
+    ist = pytz.timezone("Asia/Kolkata")
+    now_ist = datetime.now(ist)
+    active_source = "Upstox" if broker.startswith("Upstox") else "Fyers"
+    st.caption(f"🟢 Live via **{active_source}** • Auto-refresh: 60s • Updated: {now_ist.strftime('%d %b %Y, %I:%M:%S %p IST')} • Measured vs Today's 9:15 AM Open")
+
+    b1, b2, b3, b4 = st.columns(4)
+    if "NIFTY 50" in indices_info:
+        n = indices_info["NIFTY 50"]
+        b1.metric(f"NIFTY 50 • {n['direction']}", f"{n['ltp']:,.2f}", f"{n['pts_chg']:+.2f} ({n['pct_chg']:+.2f}%)")
+    if "BANK NIFTY" in indices_info:
+        bn = indices_info["BANK NIFTY"]
+        b2.metric(f"BANK NIFTY • {bn['direction']}", f"{bn['ltp']:,.2f}", f"{bn['pts_chg']:+.2f} ({bn['pct_chg']:+.2f}%)")
+
+    fno_adv, fno_dec = breadth.get("fno_adv", 0), breadth.get("fno_dec", 0)
+    fno_bias = "🟢 Bullish" if fno_adv > fno_dec else ("🔴 Bearish" if fno_dec > fno_adv else "⚪ Neutral")
+    b3.metric(f"F&O BASKET ADV/DEC • {fno_bias}", f"🟢 {fno_adv}  |  🔴 {fno_dec}", f"Net {fno_adv - fno_dec:+d}", delta_color="off")
+
+    n500_adv, n500_dec = breadth.get("n500_adv", 0), breadth.get("n500_dec", 0)
+    n500_bias = "🟢 Bullish" if n500_adv > n500_dec else ("🔴 Bearish" if n500_dec > n500_adv else "⚪ Neutral")
+    n500_idx_txt = f" ({indices_info['NIFTY 500']['pct_chg']:+.2f}%)" if "NIFTY 500" in indices_info else ""
+    b4.metric(f"NIFTY 500 ADV/DEC{n500_idx_txt}", f"🟢 {n500_adv}  |  🔴 {n500_dec}", f"{n500_bias} • Net {n500_adv - n500_dec:+d}", delta_color="off")
+
+    sector_summary = df.groupby("Sector").agg(
+        Avg_Chg=("Chg vs Open (%)", "mean"),
+        Total_Turnover=("Turnover (₹ Cr)", "sum"),
+        Advances=("Pts vs Open", lambda x: (x > 0).sum()),
+        Declines=("Pts vs Open", lambda x: (x < 0).sum())
+    ).reset_index()
+    sector_summary["Avg_Chg"] = sector_summary["Avg_Chg"].round(2)
+    sector_summary["Total_Turnover"] = sector_summary["Total_Turnover"].round(1)
+    sector_summary = compute_sector_momentum(sector_summary, lookback_minutes=lookback_mins)
+    sector_summary = sector_summary.sort_values(by="Avg_Chg", ascending=False)
+
+    sector_regime_map = dict(zip(sector_summary["Sector"], sector_summary["Sector Regime"]))
+    sector_avg_map = dict(zip(sector_summary["Sector"], sector_summary["Avg_Chg"]))
+
+    df["Sector_Avg_Turnover"] = df.groupby("Sector")["Turnover (₹ Cr)"].transform("mean").replace(0, 1)
+    df["Rel_Turnover"] = (df["Turnover (₹ Cr)"] / df["Sector_Avg_Turnover"]).round(2)
+    df["Sector_Regime"] = df["Sector"].map(sector_regime_map)
+    df["Sector_Avg_%"] = df["Sector"].map(sector_avg_map)
+
+    df_trade_log = process_auto_triggers_and_tracking(df, df_cash, df_preopen, now_ist)
+
+    tab_scanner, tab_cash_pre, tab_tracker = st.tabs([
+        "📊 F&O Momentum & Heatmap",
+        "🚀 Cash Top 5 Gainers & 9:12 Pre-Open",
+        "🧪 10-Day Forward-Test Log (Max 2/Day)"
+    ])
+    # ==================== TAB 1: F&O SCANNER & HEATMAP ====================
+    with tab_scanner:
+        st.subheader(f"🏆 Sector Strengthening & Weakening Matrix ({lookback_mins}m Momentum Delta)")
+        display_sec = sector_summary[["Sector", "Sector Regime", "Avg_Chg", "Delta %", "Advances", "Declines", "Total_Turnover"]].copy()
+        display_sec.columns = ["Sector", "Sector Regime", "Avg vs Open (%)", f"{lookback_mins}m Delta (%)", "Adv (🟢)", "Dec (🔴)", "Turnover (₹ Cr)"]
+        st.dataframe(display_sec, use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.subheader("🎯 Big-Player F&O Momentum Scanner (Futures OI + Turnover + VWAP + Sector Sync)")
+
+        call_candidates = df[
+            (df["Chg vs Open (%)"] >= min_move_pct) &
+            (df["Live LTP"] > df["VWAP"]) &
+            (df["Sector_Avg_%"] > 0) &
+            (df["Rel_Turnover"] >= 1.1)
+        ].copy()
+        call_candidates["Momentum Score"] = (
+            (call_candidates["Chg vs Open (%)"] * call_candidates["Rel_Turnover"]) +
+            (call_candidates["OI Chg (%)"].clip(lower=0) * 0.25)
+        ).round(2)
+        call_candidates = call_candidates.sort_values(by="Momentum Score", ascending=False).head(6)
+
+        put_candidates = df[
+            (df["Chg vs Open (%)"] <= -min_move_pct) &
+            (df["Live LTP"] < df["VWAP"]) &
+            (df["Sector_Avg_%"] < 0) &
+            (df["Rel_Turnover"] >= 1.1)
+        ].copy()
+        put_candidates["Momentum Score"] = (
+            (put_candidates["Chg vs Open (%)"].abs() * put_candidates["Rel_Turnover"]) +
+            (put_candidates["OI Chg (%)"].clip(lower=0) * 0.25)
+        ).round(2)
+        put_candidates = put_candidates.sort_values(by="Momentum Score", ascending=False).head(6)
+
+        opt_col1, opt_col2 = st.columns(2)
+        with opt_col1:
+            st.markdown("#### 🟢 High-Momentum BULLISH (Long / CE) Candidates")
+            if call_candidates.empty:
+                st.info("No stocks currently meet all Bullish momentum + sector alignment filters.")
+            else:
+                ce_table = call_candidates[
+                    ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup", "Rel_Turnover", "Momentum Score"]
+                ].copy()
+                ce_table.columns = ["Symbol", "Sector", "LTP", "VWAP", "Chg (%)", "OI Chg (%)", "Buildup", "Turn Ratio", "Score"]
+                st.dataframe(ce_table, use_container_width=True, hide_index=True)
+
+        with opt_col2:
+            st.markdown("#### 🔴 High-Momentum BEARISH (Short / PE) Candidates")
+            if put_candidates.empty:
+                st.info("No stocks currently meet all Bearish momentum + sector alignment filters.")
+            else:
+                pe_table = put_candidates[
+                    ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup", "Rel_Turnover", "Momentum Score"]
+                ].copy()
+                pe_table.columns = ["Symbol", "Sector", "LTP", "VWAP", "Chg (%)", "OI Chg (%)", "Buildup", "Turn Ratio", "Score"]
+                st.dataframe(pe_table, use_container_width=True, hide_index=True)
+
+        all_flagged = pd.concat([call_candidates, put_candidates])["Symbol"].unique().tolist()
+        launcher_symbols = all_flagged if all_flagged else df.sort_values(by="Chg vs Open (%)", ascending=False)["Symbol"].tolist()
+        l1, l2, l3 = st.columns([2, 1, 1])
+        with l1:
+            launch_sym = st.selectbox("⚡ Quick-Launch Chart in External Tab:", launcher_symbols)
+        with l2:
+            st.write("")
+            fyers_url = "https://" + f"trade.fyers.in/?symbol=NSE:{launch_sym}-EQ"
+            st.link_button("📊 Open in Fyers", fyers_url, use_container_width=True)
+        with l3:
+            st.write("")
+            tv_url = "https://" + f"https://tradingview.com:{launch_sym.replace('-', '_')}"
+            st.link_button("🌐 Open in TradingView", tv_url, use_container_width=True)
+
+        st.divider()
+
+        filter_col1, filter_col2 = st.columns([2, 1])
+        with filter_col1:
+            sector_options = ["All Sectors"] + list(FNO_SECTORS.keys())
+            selected_sector = st.selectbox("🔍 Filter Gainers/Losers & Heatmap by Sector:", sector_options, index=0)
+
+        filtered_df = df.copy() if selected_sector == "All Sectors" else df[df["Sector"] == selected_sector].copy()
+
+        with filter_col2:
+            avg_sec_move = filtered_df["Chg vs Open (%)"].mean()
+            st.metric(f"{selected_sector} Avg Move", f"{avg_sec_move:+.2f}%", f"{len(filtered_df)} Stocks")
+
+        gainer_col, loser_col = st.columns(2)
+        with gainer_col:
+            st.subheader(f"🚀 Top 5 F&O Gainers ({selected_sector})")
+            top_5_gainers = filtered_df.sort_values(by="Chg vs Open (%)", ascending=False).head(5)[
+                ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup"]
+            ].reset_index(drop=True)
+            st.dataframe(top_5_gainers, use_container_width=True, hide_index=True)
+
+        with loser_col:
+            st.subheader(f"🔻 Top 5 F&O Losers ({selected_sector})")
+            top_5_losers = filtered_df.sort_values(by="Chg vs Open (%)", ascending=True).head(5)[
+                ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup"]
+            ].reset_index(drop=True)
+            st.dataframe(top_5_losers, use_container_width=True, hide_index=True)
+
+        st.divider()
+
+        st.subheader(f"🗺️ NSE F&O Heatmap — {selected_sector} (vs Today's Open)")
+        treemap_path = [px.Constant("NSE F&O"), "Sector", "Symbol"] if selected_sector == "All Sectors" else [px.Constant(selected_sector), "Symbol"]
+
+        fig = px.treemap(
+            filtered_df,
+            path=treemap_path,
+            values="Abs_Move",
+            color="Chg vs Open (%)",
+            color_continuous_scale=["#8B0000", "#FF4B4B", "#262730", "#00C853", "#006400"],
+            color_continuous_midpoint=0,
+            custom_data=["Today's Open", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup"]
+        )
+        fig.update_traces(
+            texttemplate="<b>%{label}</b><br>%{customdata[3]:+.2f}% | OI %{customdata[4]:+.1f}%",
+            hovertemplate="<b>%{label}</b><br>Open: ₹%{customdata[0]}<br>LTP: ₹%{customdata[1]}<br>VWAP: ₹%{customdata[2]}<br>Chg: %{customdata[3]:+.2f}%<br>Futures OI Chg: %{customdata[4]:+.2f}% (%{customdata[5]})<extra></extra>",
+            textfont_size=13
+        )
+        fig.update_layout(margin=dict(t=10, l=5, r=5, b=5), height=520)
+        st.plotly_chart(fig, use_container_width=True)
+
+    # ==================== TAB 2: CASH TOP 5 GAINERS & PRE-OPEN HOTLIST ====================
+    with tab_cash_pre:
+        c1, c2 = st.columns(2)
+        with c1:
+            st.subheader("🚀 Nifty 500 Cash Top 5 Gainers (5%–15% Runner Candidates)")
+            st.caption("Filtered for +2.0% to +8.5% move, above VWAP, and ₹15 Cr+ turnover (avoids thin 5% circuit traps).")
+            if df_cash is None or df_cash.empty:
+                st.info("Waiting for Nifty 500 cash market data...")
+            else:
+                cash_filtered = df_cash[
+                    (df_cash["Chg vs Open (%)"] >= 2.0) &
+                    (df_cash["Chg vs Open (%)"] <= 8.5) &
+                    (df_cash["Live LTP"] > df_cash["VWAP"]) &
+                    (df_cash["Turnover (₹ Cr)"] >= 15.0)
+                ].sort_values(by="Chg vs Open (%)", ascending=False).head(5)
+
+                if cash_filtered.empty:
+                    st.info("No Nifty 500 cash stocks currently meet the +2% to +8.5% VWAP & ₹15 Cr liquidity filter.")
+                else:
+                    st.dataframe(cash_filtered[["Symbol", "Live LTP", "VWAP", "Chg vs Open (%)", "Turnover (₹ Cr)"]], use_container_width=True, hide_index=True)
+
+        with c2:
+            st.subheader("🌅 Pre-Open / Opening Gap Hotlist (vs Prev Close)")
+            st.caption("Captures +1.5% to +6.0% gap-ups with strong volume (best checked between 9:10 AM – 9:25 AM).")
+            if df_preopen is None or df_preopen.empty:
+                st.info("No pre-open data available yet.")
+            else:
+                pre_top = df_preopen[
+                    (df_preopen["Gap (%)"] >= 1.5) &
+                    (df_preopen["Gap (%)"] <= 6.0) &
+                    (df_preopen["Turnover (₹ Cr)"] >= 1.0)
+                ].sort_values(by="Gap (%)", ascending=False).head(8)
+
+                if pre_top.empty:
+                    st.info("No stocks currently showing +1.5% to +6.0% gap with ₹1 Cr+ turnover.")
+                else:
+                    st.dataframe(pre_top, use_container_width=True, hide_index=True)
+
+    # ==================== TAB 3: 10-DAY FORWARD-TEST SCORECARD & LOG ====================
+    with tab_tracker:
+        st.subheader(f"🧪 Forward-Test Scorecard (₹{capital_rs:,} Capital | ₹{risk_per_trade_rs}/Trade Risk | Max {max_trades_per_day}/Day)")
+        today_str = now_ist.strftime("%Y-%m-%d")
+        today_count = len(df_trade_log[df_trade_log["Date"] == today_str]) if not df_trade_log.empty else 0
+
+        if df_trade_log.empty:
+            st.info(f"No trades triggered yet. Auto-trigger window is **9:20 AM – 10:45 AM IST** (Today: {today_count}/{max_trades_per_day} trades).")
+        else:
+            closed_df = df_trade_log[df_trade_log["Status"] != "OPEN"].copy()
+            total_trades = len(df_trade_log)
+            wins = int((closed_df["Net_PnL_Rs"].astype(float) > 0).sum()) if not closed_df.empty else 0
+            losses = int((closed_df["Net_PnL_Rs"].astype(float) < 0).sum()) if not closed_df.empty else 0
+            win_rate = round((wins / len(closed_df)) * 100, 1) if not closed_df.empty else 0.0
+            net_pnl_total = round(closed_df["Net_PnL_Rs"].astype(float).sum(), 2) if not closed_df.empty else 0.0
+            net_r_total = round(closed_df["R_Multiple"].astype(float).sum(), 2) if not closed_df.empty else 0.0
+
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("Today's Triggers", f"{today_count} / {max_trades_per_day}")
+            m2.metric("Total Signals Logged", f"{total_trades} (Closed: {len(closed_df)})")
+            m3.metric("Win Rate", f"{win_rate}%", f"{wins}W / {losses}L")
+            m4.metric("Net R-Multiple", f"{net_r_total:+.2f}R")
+            m5.metric("Net P&L (After Fees)", f"₹{net_pnl_total:+,.2f}")
+
+            st.dataframe(df_trade_log.iloc[::-1], use_container_width=True, hide_index=True)
+
+            dl_col1, dl_col2 = st.columns([1, 3])
+            with dl_col1:
+                st.download_button(
+                    "⬇️ Download trade_log.csv",
+                    data=df_trade_log.to_csv(index=False).encode("utf-8"),
+                    file_name="trade_log.csv",
+                    mime="text/csv",
+                    use_container_width=True
+                )
+
+
