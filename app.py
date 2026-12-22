@@ -1,194 +1,561 @@
 import os
 import time
+import hashlib
 from datetime import datetime
+from io import StringIO
+from urllib.parse import urlparse, parse_qs
+
+import pandas as pd
+import plotly.express as px
 import pytz
 import requests
-import pandas as pd
 import streamlit as st
+from streamlit_autorefresh import st_autorefresh
 
-# ==========================================
-# PAGE CONFIG & CONSTANTS
-# ==========================================
-st.set_page_config(page_title="NSE Nifty 500 Cash Scanner", layout="wide")
-IST = pytz.timezone("Asia/Kolkata")
+# 1. Page Configuration & 60-Second Auto-Refresh
+st.set_page_config(page_title="NSE F&O + Cash Momentum Scanner", layout="wide")
+st_autorefresh(interval=60_000, key="dual_broker_fno_cash_dashboard_v13")
+
+st.title("⚡ NSE F&O + Cash Momentum & 2-Trade Forward-Test Scanner")
 
 TRADE_LOG_FILE = "trade_log.csv"
-MAX_DAILY_TRADES = 2
-MAX_GAP_PCT = 3.0
-MIN_CANDLE_TURNOVER = 2_500_000  # ₹25 Lakh minimum 5-min turnover
 
-# Load credentials safely from Streamlit Secrets
-TELEGRAM_BOT_TOKEN = st.secrets.get("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = st.secrets.get("TELEGRAM_CHAT_ID", "")
-UPSTOX_ACCESS_TOKEN = st.secrets.get("UPSTOX_ACCESS_TOKEN", "")
-FYERS_CLIENT_ID = st.secrets.get("FYERS_CLIENT_ID", "")
-FYERS_ACCESS_TOKEN = st.secrets.get("FYERS_ACCESS_TOKEN", "")
-
-
-# ==========================================
-# DTYPE-SAFE TRADE LOG HANDLER
-# ==========================================
-LOG_COLUMNS = {
-    "date": "str",
-    "symbol": "str",
-    "entry_time": "str",
-    "entry_price": "float64",
-    "sl_price": "float64",
-    "target_1": "float64",
-    "qty": "int64",
-    "status": "str",
-    "exit_time": "str",
-    "exit_price": "float64",
-    "pnl": "float64",
+# 2. Curated NSE F&O Stocks by Sector
+FNO_SECTORS = {
+    "Banking": ["HDFCBANK", "ICICIBANK", "SBIN", "AXISBANK", "KOTAKBANK", "INDUSINDBK", "BANKBARODA", "PNB", "FEDERALBNK", "AUBANK"],
+    "IT": ["TCS", "INFY", "HCLTECH", "WIPRO", "TECHM", "LTIM", "PERSISTENT", "COFORGE", "MPHASIS"],
+    "Auto": ["MARUTI", "M&M", "BAJAJ-AUTO", "EICHERMOT", "HEROMOTOCO", "TVSMOTOR", "ASHOKLEY", "BHARATFORG", "MOTHERSON"],
+    "Pharma & Healthcare": ["SUNPHARMA", "CIPLA", "DRREDDY", "DIVISLAB", "APOLLOHOSP", "LUPIN", "AUROPHARMA", "BIOCON", "LAURUSLABS"],
+    "Financials": ["BAJFINANCE", "BAJAJFINSV", "CHOLAFIN", "SHRIRAMFIN", "JIOFIN", "SBILIFE", "HDFCLIFE", "ICICIGI", "PFC", "RECLTD"],
+    "Metals & Mining": ["TATASTEEL", "HINDALCO", "JSWSTEEL", "VEDL", "NMDC", "NATIONALUM", "SAIL", "HINDZINC"],
+    "Energy & Oil": ["RELIANCE", "ONGC", "NTPC", "POWERGRID", "BPCL", "IOC", "GAIL", "TATAPOWER", "ADANIPOWER"],
+    "FMCG": ["HINDUNILVR", "ITC", "NESTLEIND", "BRITANNIA", "TATACONSUM", "GODREJCP", "MARICO", "DABUR", "VBL"],
+    "Capital Goods & Infra": ["LT", "HAL", "BEL", "SIEMENS", "ABB", "ADANIPORTS", "DLF", "INDIGO", "BHEL", "POLYCAB"]
 }
 
+# 3. Helper Functions: Telegram & Trade Log Persistence
+def send_telegram_message(bot_token, chat_id, text):
+    if not (bot_token and chat_id):
+        return False, "Missing Telegram credentials"
+    try:
+        tg_host = "https://" + "api.telegram.org"
+        url = f"{tg_host}/bot{bot_token}/sendMessage"
+        resp = requests.post(
+            url,
+            json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+            timeout=8
+        )
+        return resp.status_code == 200, resp.text
+    except Exception as e:
+        return False, str(e)
 
-def load_trade_log() -> pd.DataFrame:
-    if not os.path.exists(TRADE_LOG_FILE):
-        df = pd.DataFrame({col: pd.Series(dtype=dt) for col, dt in LOG_COLUMNS.items()})
-        df.to_csv(TRADE_LOG_FILE, index=False)
-        return df
+def load_trade_log():
+    cols = [
+        "Date", "Trigger_Time", "Segment", "Symbol", "Direction", "Sector_Or_Tag",
+        "Entry", "Stop_Loss", "Target", "Qty", "Capital_Used", "Max_Risk_Rs",
+        "Status", "Exit_Price", "Exit_Time", "Net_PnL_Rs", "R_Multiple"
+    ]
+    if os.path.exists(TRADE_LOG_FILE):
+        try:
+            df_log = pd.read_csv(TRADE_LOG_FILE)
+            for c in cols:
+                if c not in df_log.columns:
+                    df_log[c] = ""
+            return df_log[cols]
+        except Exception:
+            pass
+    return pd.DataFrame(columns=cols)
 
-    df = pd.read_csv(TRADE_LOG_FILE)
-    for col, dt in LOG_COLUMNS.items():
-        if col not in df.columns:
-            df[col] = "" if dt == "str" else 0
-        if dt == "str":
-            df[col] = df[col].fillna("").astype(str)
-        elif dt == "int64":
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype("int64")
+def save_trade_log(df_log):
+    df_log.to_csv(TRADE_LOG_FILE, index=False)
+
+# 4. Sidebar: Broker Selection, Telegram & Capital Rules
+with st.sidebar:
+    st.header("🔄 Broker Selection")
+    broker = st.radio(
+        "Choose Live Data Feed:",
+        ["Upstox (1-Year Analytics Token)", "Fyers (Daily Auth Code)"],
+        index=0
+    )
+    st.divider()
+
+    if broker.startswith("Upstox"):
+        st.subheader("🟣 Upstox Settings")
+        upstox_token = st.text_input(
+            "Upstox Access / Analytics Token",
+            value=st.secrets.get("UPSTOX_ACCESS_TOKEN", ""),
+            type="password"
+        )
+        st.caption("Upstox Analytics Tokens stay valid for 1 year without daily login.")
+    else:
+        st.subheader("🔵 Fyers Daily Login")
+        default_redirect = "https://" + "trade.fyers.in/api-login/redirect-uri/index.html"
+        fyers_app_id = st.text_input("Fyers App ID (e.g., XXXXX-100)", value=st.secrets.get("FYERS_APP_ID", ""))
+        fyers_secret_id = st.text_input("Fyers Secret ID", value=st.secrets.get("FYERS_SECRET_ID", ""), type="password")
+        fyers_redirect_uri = st.text_input("Redirect URI", value=st.secrets.get("FYERS_REDIRECT_URI", default_redirect))
+
+        if fyers_app_id and fyers_redirect_uri:
+            fyers_auth_url = "https://" + "api-t1.fyers.in/api/v3/generate-authcode"
+            login_url = f"{fyers_auth_url}?client_id={fyers_app_id}&redirect_uri={fyers_redirect_uri}&response_type=code&state=sample"
+            st.link_button("1️⃣ Open Fyers Login Page", login_url, use_container_width=True)
+
+        auth_input = st.text_input("2️⃣ Paste Redirect URL or auth_code here:", placeholder="Paste full URL after login...")
+        if st.button("3️⃣ Generate Today's Access Token", use_container_width=True):
+            if not (fyers_app_id and fyers_secret_id and auth_input):
+                st.error("Please fill App ID, Secret ID, and paste the Redirect URL.")
+            else:
+                auth_code = parse_qs(urlparse(auth_input).query).get("auth_code", [""])[0] if "auth_code=" in auth_input else auth_input.strip()
+                app_id_hash = hashlib.sha256(f"{fyers_app_id}:{fyers_secret_id}".encode()).hexdigest()
+                validate_url = "https://" + "api-t1.fyers.in/api/v3/validate-authcode"
+                resp = requests.post(
+                    validate_url,
+                    json={"grant_type": "authorization_code", "appIdHash": app_id_hash, "code": auth_code},
+                    timeout=10
+                ).json()
+                if resp.get("s") == "ok" and "access_token" in resp:
+                    st.session_state["fyers_daily_token"] = resp["access_token"]
+                    st.success("✅ Fyers token active for today!")
+                else:
+                    st.error(f"Token generation failed: {resp.get('message', resp)}")
+
+        manual_fyers_token = st.text_input("Or paste Access Token directly:", value=st.session_state.get("fyers_daily_token", ""), type="password")
+        if manual_fyers_token:
+            st.session_state["fyers_daily_token"] = manual_fyers_token
+
+    st.divider()
+    st.subheader("📲 Telegram & Paper-Test Rules")
+    enable_auto_alerts = st.toggle("Enable Auto Entry Alerts & CSV Log", value=True)
+    tg_bot_token = st.text_input("Telegram Bot Token", value=st.secrets.get("TELEGRAM_BOT_TOKEN", ""), type="password")
+    tg_chat_id = st.text_input("Telegram Chat ID", value=st.secrets.get("TELEGRAM_CHAT_ID", ""))
+
+    if st.button("🔔 Send Test Telegram Ping", use_container_width=True):
+        ok, msg = send_telegram_message(tg_bot_token, tg_chat_id, "✅ <b>NSE Scanner Connected!</b> Ready for 2-trades/day forward testing.")
+        if ok:
+            st.success("Telegram ping sent!")
         else:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0).astype("float64")
-    return df
+            st.error(f"Failed: {msg}")
 
+    capital_rs = st.number_input("Test Capital (₹)", min_value=5000, max_value=500000, value=20000, step=5000)
+    risk_per_trade_rs = st.number_input("Max Risk Per Trade (₹)", min_value=100, max_value=10000, value=250, step=50)
+    max_trades_per_day = st.number_input("Max Trades Per Day", min_value=1, max_value=5, value=2, step=1)
+    cutoff_11am = st.checkbox("Auto-Exit Open Paper Trades at 11:00 AM (Job Mode)", value=False)
 
-def log_new_trade(symbol: str, entry_price: float, sl_price: float, target_1: float, qty: int) -> bool:
-    df = load_trade_log()
-    today_str = datetime.now(IST).strftime("%Y-%m-%d")
-    now_time = datetime.now(IST).strftime("%H:%M:%S")
+    st.divider()
+    st.subheader("⚙️ Momentum Sensitivity")
+    lookback_mins = st.slider("Sector Lookback Window (mins)", min_value=5, max_value=30, value=15, step=5)
+    min_move_pct = st.slider("Min F&O Move vs Open (%)", min_value=0.5, max_value=3.0, value=1.2, step=0.1)
 
-    today_trades = df[df["date"] == today_str]
-    if len(today_trades) >= MAX_DAILY_TRADES:
-        return False
-    if symbol in today_trades["symbol"].values:
-        return False
+# 5. Cache Upstox Equity + Near-Month Futures Maps & Nifty 500 List
+@st.cache_data(ttl=86400)
+def get_upstox_instrument_maps():
+    proto = "https://"
+    host = "assets." + "upstox.com"
+    path = "/market-quote/instruments/exchange/complete.csv.gz"
+    df_inst = pd.read_csv(proto + host + path, compression="gzip", low_memory=False)
 
-    new_row = pd.DataFrame([{
-        "date": str(today_str),
-        "symbol": str(symbol),
-        "entry_time": str(now_time),
-        "entry_price": float(round(entry_price, 2)),
-        "sl_price": float(round(sl_price, 2)),
-        "target_1": float(round(target_1, 2)),
-        "qty": int(qty),
-        "status": "OPEN",
-        "exit_time": "",
-        "exit_price": 0.0,
-        "pnl": 0.0,
-    }])
+    eq_df = df_inst[df_inst["exchange"] == "NSE_EQ"]
+    eq_map = dict(zip(eq_df["tradingsymbol"], eq_df["instrument_key"]))
 
-    df = pd.concat([df, new_row], ignore_index=True)
-    df.to_csv(TRADE_LOG_FILE, index=False)
-    return True
+    fo_df = df_inst[
+        (df_inst["exchange"] == "NSE_FO") &
+        (df_inst["instrument_type"].astype(str).str.startswith("FUT"))
+    ].copy()
+    fo_df["expiry_dt"] = pd.to_datetime(fo_df["expiry"], errors="coerce")
+    fo_df = fo_df.dropna(subset=["expiry_dt"]).sort_values("expiry_dt")
 
+    sym_col = "asset_symbol" if "asset_symbol" in fo_df.columns else "name"
+    fut_df = fo_df.drop_duplicates(subset=[sym_col], keep="first")
+    fut_map = dict(zip(fut_df[sym_col], fut_df["instrument_key"]))
 
-# ==========================================
-# TELEGRAM ALERT SENDER
-# ==========================================
-def send_telegram_alert(bot_token: str, chat_id: str, msg: str) -> bool:
-    if not bot_token or not chat_id:
-        return False
-    url = f"https://telegram.org{bot_token}/sendMessage"
-    payload = {
-        "chat_id": str(chat_id).strip(),
-        "text": msg,
-        "parse_mode": "Markdown",
-    }
+    return eq_map, fut_map
+
+@st.cache_data(ttl=86400)
+def get_nifty500_symbols():
     try:
-        resp = requests.post(url, json=payload, timeout=8)
-        return resp.status_code == 200
+        proto = "https://"
+        host = "www." + "niftyindices.com"
+        path = "/IndexConstituent/ind_nifty500list.csv"
+        headers = {"User-Agent": "Mozilla/5.0"}
+        resp = requests.get(proto + host + path, headers=headers, timeout=10)
+        if resp.status_code == 200:
+            df_n500 = pd.read_csv(StringIO(resp.text))
+            return df_n500["Symbol"].dropna().unique().tolist()
     except Exception:
-        return False
+        pass
+    return []
 
+def classify_oi_buildup(pct_chg, oi_chg_pct):
+    if pct_chg > 0 and oi_chg_pct > 0.5:
+        return "🟢 Long Buildup"
+    elif pct_chg < 0 and oi_chg_pct > 0.5:
+        return "🔴 Short Buildup"
+    elif pct_chg > 0 and oi_chg_pct < -0.5:
+        return "🔵 Short Covering"
+    elif pct_chg < 0 and oi_chg_pct < -0.5:
+        return "🟡 Long Unwinding"
+    return "⚪ Neutral OI"
 
-# ==========================================
-# BROKER 5-MIN DATA FETCHERS (UPSTOX / FYERS)
-# ==========================================
-def fetch_upstox_5m_candles(instrument_key: str, access_token: str) -> pd.DataFrame:
-    if not access_token:
-        return pd.DataFrame()
-    encoded_key = requests.utils.quote(instrument_key, safe="")
-    url = f"https://upstox.com{encoded_key}/1minute"
-    headers = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
+# 6. Data Fetcher: Upstox (F&O + Nifty 500 Cash + Pre-Open)
+def fetch_upstox_data(token):
+    eq_map, fut_map = get_upstox_instrument_maps()
+    symbol_to_sector = {sym: sec for sec, syms in FNO_SECTORS.items() for sym in syms}
+    n500_syms = get_nifty500_symbols()
+
+    all_eq_syms = list(set(list(symbol_to_sector.keys()) + n500_syms))
+    eq_keys = [eq_map[sym] for sym in all_eq_syms if sym in eq_map]
+    fut_keys = [fut_map[sym] for sym in symbol_to_sector.keys() if sym in fut_map]
+    rev_fut_map = {v: k for k, v in fut_map.items()}
+    index_keys = ["NSE_INDEX|Nifty 50", "NSE_INDEX|Nifty Bank", "NSE_INDEX|Nifty 500"]
+
+    proto = "https://"
+    host = "api." + "upstox.com"
+    path = "/v2/market-quote/quotes"
+    url = proto + host + path
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+
+    all_keys = list(set(index_keys + eq_keys + fut_keys))
+    combined_data = {}
+    for i in range(0, len(all_keys), 450):
+        batch = all_keys[i:i + 450]
+        resp = requests.get(url, headers=headers, params={"instrument_key": ",".join(batch)}, timeout=15)
+        if resp.status_code != 200:
+            return None, None, None, {}, {}, f"Upstox API Error ({resp.status_code}): {resp.text}"
+        combined_data.update(resp.json().get("data", {}))
+
+    if "baseline_oi" not in st.session_state:
+        st.session_state.baseline_oi = {}
+
+    fut_oi_map = {}
+    for resp_key, quote in combined_data.items():
+        inst_token = quote.get("instrument_token", "")
+        if inst_token in rev_fut_map:
+            sym = rev_fut_map[inst_token]
+            curr_oi = float(quote.get("oi", 0) or 0)
+            prev_oi = float(quote.get("prev_oi", 0) or quote.get("oi_day_low", 0) or 0)
+            if curr_oi > 0:
+                if prev_oi <= 0:
+                    st.session_state.baseline_oi.setdefault(sym, curr_oi)
+                    prev_oi = st.session_state.baseline_oi[sym]
+                oi_pct = ((curr_oi - prev_oi) / prev_oi) * 100 if prev_oi > 0 else 0.0
+                fut_oi_map[sym] = round(oi_pct, 2)
+
+    indices_info, fno_rows, cash_rows, preopen_rows = {}, [], [], []
+    n500_set = set(n500_syms)
+    n500_adv, n500_dec = 0, 0
+
+    for resp_key, quote in combined_data.items():
+        inst_token = quote.get("instrument_token", "")
+        if inst_token in rev_fut_map:
+            continue
+
+        ltp = float(quote.get("last_price", 0))
+        ohlc = quote.get("ohlc", {})
+        today_open = float(ohlc.get("open", 0))
+        day_high = float(ohlc.get("high", ltp))
+        day_low = float(ohlc.get("low", ltp))
+        prev_close = float(ohlc.get("close", 0))
+
+        if inst_token in index_keys or "Nifty" in resp_key:
+            if today_open > 0 and ltp > 0:
+                pts_chg = ltp - today_open
+                pct_chg = (pts_chg / today_open) * 100
+                label = "NIFTY 50" if "50" in resp_key and "500" not in resp_key else ("NIFTY 500" if "500" in resp_key else "BANK NIFTY")
+                indices_info[label] = {
+                    "open": round(today_open, 2),
+                    "ltp": round(ltp, 2),
+                    "pts_chg": round(pts_chg, 2),
+                    "pct_chg": round(pct_chg, 2),
+                    "direction": "🟢 BULLISH" if pts_chg > 0 else ("🔴 BEARISH" if pts_chg < 0 else "⚪ FLAT")
+                }
+            continue
+
+        symbol = quote.get("symbol", "")
+        volume = int(quote.get("volume", 0))
+        vwap = float(quote.get("average_price", 0)) or ltp
+
+        ref_pre_price = today_open if today_open > 0 else ltp
+        gap_pct = ((ref_pre_price - prev_close) / prev_close) * 100 if (prev_close > 0 and ref_pre_price > 0) else 0.0
+        if prev_close > 0 and ref_pre_price > 0:
+            pre_val_cr = round((volume * ref_pre_price) / 1e7, 2)
+            preopen_rows.append({
+                "Symbol": symbol,
+                "Segment": "F&O" if symbol in symbol_to_sector else "CASH",
+                "Prev Close": round(prev_close, 2),
+                "Pre/Open Price": round(ref_pre_price, 2),
+                "Gap (%)": round(gap_pct, 2),
+                "Turnover (₹ Cr)": pre_val_cr
+            })
+
+        if today_open <= 0 or ltp <= 0:
+            continue
+
+        pts_chg = ltp - today_open
+        pct_chg = (pts_chg / today_open) * 100
+        turnover_cr = round((volume * vwap) / 1e7, 2)
+
+        if symbol in n500_set:
+            if pts_chg > 0:
+                n500_adv += 1
+            elif pts_chg < 0:
+                n500_dec += 1
+
+        if symbol in symbol_to_sector:
+            oi_chg_pct = fut_oi_map.get(symbol, 0.0)
+            fno_rows.append({
+                "Symbol": symbol,
+                "Sector": symbol_to_sector[symbol],
+                "Today's Open": round(today_open, 2),
+                "Live LTP": round(ltp, 2),
+                "Day High": round(day_high, 2),
+                "Day Low": round(day_low, 2),
+                "VWAP": round(vwap, 2),
+                "Pts vs Open": round(pts_chg, 2),
+                "Chg vs Open (%)": round(pct_chg, 2),
+                "OI Chg (%)": oi_chg_pct,
+                "Buildup": classify_oi_buildup(pct_chg, oi_chg_pct),
+                "Turnover (₹ Cr)": turnover_cr,
+                "Abs_Move": max(abs(pct_chg), 0.15)
+            })
+        elif symbol in n500_set:
+            cash_rows.append({
+                "Symbol": symbol,
+                "Prev Close": round(prev_close, 2),
+                "Today's Open": round(today_open, 2),
+                "Gap (%)": round(gap_pct, 2),
+                "Live LTP": round(ltp, 2),
+                "Day High": round(day_high, 2),
+                "Day Low": round(day_low, 2),
+                "VWAP": round(vwap, 2),
+                "Chg vs Open (%)": round(pct_chg, 2),
+                "Turnover (₹ Cr)": turnover_cr
+            })
+
+    df_fno = pd.DataFrame(fno_rows)
+    df_cash = pd.DataFrame(cash_rows)
+    df_preopen = pd.DataFrame(preopen_rows)
+    fno_adv = int((df_fno["Pts vs Open"] > 0).sum()) if not df_fno.empty else 0
+    fno_dec = int((df_fno["Pts vs Open"] < 0).sum()) if not df_fno.empty else 0
+    breadth = {"fno_adv": fno_adv, "fno_dec": fno_dec, "n500_adv": n500_adv, "n500_dec": n500_dec}
+    return df_fno, df_cash, df_preopen, indices_info, breadth, None
+
+# 7. Cache Fyers Near-Month Futures Map
+@st.cache_data(ttl=86400)
+def get_fyers_futures_map():
     try:
-        r = requests.get(url, headers=headers, timeout=8)
-        candles = r.json().get("data", {}).get("candles", [])
-        if not candles:
-            return pd.DataFrame()
-        df_1m = pd.DataFrame(candles, columns=["timestamp", "open", "high", "low", "close", "volume", "oi"])
-        df_1m["timestamp"] = pd.to_datetime(df_1m["timestamp"])
-        df_1m = df_1m.sort_values("timestamp").set_index("timestamp")
-        df_5m = df_1m.resample("5min").agg({
-            "open": "first",
-            "high": "max",
-            "low": "min",
-            "close": "last",
-            "volume": "sum"
-        }).dropna().reset_index()
-        return df_5m
+        proto = "https://"
+        host = "public." + "fyers.in"
+        path = "/sym_details/NSE_FO.csv"
+        df_fo = pd.read_csv(proto + host + path, header=None, low_memory=False)
+        fut_rows = df_fo[df_fo[9].astype(str).str.endswith("FUT")].copy()
+        fut_rows[8] = pd.to_numeric(fut_rows[8], errors="coerce")
+        fut_rows = fut_rows.dropna(subset=[8]).sort_values(8)
+        fut_rows = fut_rows.drop_duplicates(subset=[13], keep="first")
+        return dict(zip(fut_rows[13].astype(str).str.strip(), fut_rows[9].astype(str).str.strip()))
     except Exception:
-        return pd.DataFrame()
+        return {}
+def fetch_fyers_data(app_id, access_token):
+    symbol_to_sector = {sym: sec for sec, syms in FNO_SECTORS.items() for sym in syms}
+    n500_syms = get_nifty500_symbols()
+    fyers_fut_map = get_fyers_futures_map()
+    rev_fyers_fut = {v: k for k, v in fyers_fut_map.items()}
 
+    all_target_syms = list(set(list(symbol_to_sector.keys()) + n500_syms))
+    fyers_stock_syms = [f"NSE:{sym}-EQ" for sym in all_target_syms]
+    fyers_fut_syms = [fyers_fut_map[sym] for sym in symbol_to_sector.keys() if sym in fyers_fut_map]
+    fyers_index_syms = ["NSE:NIFTY50-INDEX", "NSE:NIFTYBANK-INDEX", "NSE:NIFTY500-INDEX"]
+    all_syms = list(set(fyers_index_syms + fyers_stock_syms + fyers_fut_syms))
 
-def fetch_fyers_5m_candles(symbol: str, client_id: str, access_token: str) -> pd.DataFrame:
-    if not client_id or not access_token:
-        return pd.DataFrame()
-    today_str = datetime.now(IST).strftime("%Y-%m-%d")
-    url = "https://fyers.in"
-    headers = {"Authorization": f"{client_id}:{access_token}"}
-    params = {
-        "symbol": f"NSE:{symbol}-EQ",
-        "resolution": "5",
-        "date_format": "1",
-        "range_from": today_str,
-        "range_to": today_str,
-        "cont_flag": "1",
-    }
+    headers = {"Authorization": f"{app_id}:{access_token}"}
+    raw_items = []
+    proto = "https://"
+    host = "api-t1." + "fyers.in"
+    path = "/data/quotes"
+    fyers_quotes_url = proto + host + path
+
+    for i in range(0, len(all_syms), 50):
+        batch = all_syms[i:i + 50]
+        resp = requests.get(fyers_quotes_url, headers=headers, params={"symbols": ",".join(batch)}, timeout=10)
+        if resp.status_code != 200:
+            return None, None, None, {}, {}, f"Fyers HTTP Error ({resp.status_code}): {resp.text}"
+
+        payload = resp.json()
+        if payload.get("s") != "ok":
+            return None, None, None, {}, {}, f"Fyers API Error: {payload.get('message', payload)}"
+        raw_items.extend(payload.get("d", []))
+
+    if "baseline_oi" not in st.session_state:
+        st.session_state.baseline_oi = {}
+
+    fut_oi_map = {}
+    for item in raw_items:
+        n = item.get("n", "")
+        if n in rev_fyers_fut:
+            sym = rev_fyers_fut[n]
+            v = item.get("v", {})
+            curr_oi = float(v.get("oi", 0) or 0)
+            prev_oi = float(v.get("pdoi", 0) or v.get("prev_oi", 0) or 0)
+            if curr_oi > 0:
+                if prev_oi <= 0:
+                    st.session_state.baseline_oi.setdefault(sym, curr_oi)
+                    prev_oi = st.session_state.baseline_oi[sym]
+                oi_pct = ((curr_oi - prev_oi) / prev_oi) * 100 if prev_oi > 0 else 0.0
+                fut_oi_map[sym] = round(oi_pct, 2)
+
+    indices_info, fno_rows, cash_rows, preopen_rows = {}, [], [], []
+    n500_set = set(n500_syms)
+    n500_adv, n500_dec = 0, 0
+
+    for item in raw_items:
+        n = item.get("n", "")
+        if n in rev_fyers_fut:
+            continue
+
+        v = item.get("v", {})
+        ltp = float(v.get("lp", 0))
+        today_open = float(v.get("open_price", 0))
+        day_high = float(v.get("high_price", ltp))
+        day_low = float(v.get("low_price", ltp))
+        prev_close = float(v.get("prev_close_price", 0))
+
+        if n in fyers_index_syms:
+            if today_open > 0 and ltp > 0:
+                pts_chg = ltp - today_open
+                pct_chg = (pts_chg / today_open) * 100
+                label = "NIFTY 50" if "NIFTY50" in n else ("NIFTY 500" if "NIFTY500" in n else "BANK NIFTY")
+                indices_info[label] = {
+                    "open": round(today_open, 2),
+                    "ltp": round(ltp, 2),
+                    "pts_chg": round(pts_chg, 2),
+                    "pct_chg": round(pct_chg, 2),
+                    "direction": "🟢 BULLISH" if pts_chg > 0 else ("🔴 BEARISH" if pts_chg < 0 else "⚪ FLAT")
+                }
+            continue
+
+        clean_sym = n.replace("NSE:", "").replace("-EQ", "")
+        volume = int(v.get("volume", 0))
+        vwap = float(v.get("atp", 0)) or ltp
+
+        ref_pre_price = today_open if today_open > 0 else ltp
+        gap_pct = ((ref_pre_price - prev_close) / prev_close) * 100 if (prev_close > 0 and ref_pre_price > 0) else 0.0
+        if prev_close > 0 and ref_pre_price > 0:
+            pre_val_cr = round((volume * ref_pre_price) / 1e7, 2)
+            preopen_rows.append({
+                "Symbol": clean_sym,
+                "Segment": "F&O" if clean_sym in symbol_to_sector else "CASH",
+                "Prev Close": round(prev_close, 2),
+                "Pre/Open Price": round(ref_pre_price, 2),
+                "Gap (%)": round(gap_pct, 2),
+                "Turnover (₹ Cr)": pre_val_cr
+            })
+
+        if today_open <= 0 or ltp <= 0:
+            continue
+
+        pts_chg = ltp - today_open
+        pct_chg = (pts_chg / today_open) * 100
+        turnover_cr = round((volume * vwap) / 1e7, 2)
+
+        if clean_sym in n500_set:
+            if pts_chg > 0:
+                n500_adv += 1
+            elif pts_chg < 0:
+                n500_dec += 1
+
+        if clean_sym in symbol_to_sector:
+            oi_chg_pct = fut_oi_map.get(clean_sym, 0.0)
+            fno_rows.append({
+                "Symbol": clean_sym,
+                "Sector": symbol_to_sector[clean_sym],
+                "Today's Open": round(today_open, 2),
+                "Live LTP": round(ltp, 2),
+                "Day High": round(day_high, 2),
+                "Day Low": round(day_low, 2),
+                "VWAP": round(vwap, 2),
+                "Pts vs Open": round(pts_chg, 2),
+                "Chg vs Open (%)": round(pct_chg, 2),
+                "OI Chg (%)": oi_chg_pct,
+                "Buildup": classify_oi_buildup(pct_chg, oi_chg_pct),
+                "Turnover (₹ Cr)": turnover_cr,
+                "Abs_Move": max(abs(pct_chg), 0.15)
+            })
+        elif clean_sym in n500_set:
+            cash_rows.append({
+                "Symbol": clean_sym,
+                "Prev Close": round(prev_close, 2),
+                "Today's Open": round(today_open, 2),
+                "Gap (%)": round(gap_pct, 2),
+                "Live LTP": round(ltp, 2),
+                "Day High": round(day_high, 2),
+                "Day Low": round(day_low, 2),
+                "VWAP": round(vwap, 2),
+                "Chg vs Open (%)": round(pct_chg, 2),
+                "Turnover (₹ Cr)": turnover_cr
+            })
+
+    df_fno = pd.DataFrame(fno_rows)
+    df_cash = pd.DataFrame(cash_rows)
+    df_preopen = pd.DataFrame(preopen_rows)
+    fno_adv = int((df_fno["Pts vs Open"] > 0).sum()) if not df_fno.empty else 0
+    fno_dec = int((df_fno["Pts vs Open"] < 0).sum()) if not df_fno.empty else 0
+    breadth = {"fno_adv": fno_adv, "fno_dec": fno_dec, "n500_adv": n500_adv, "n500_dec": n500_dec}
+    return df_fno, df_cash, df_preopen, indices_info, breadth, None
+# 7B. 5-Minute Intraday Candle Fetcher & Updated Cash Entry Evaluator
+def fetch_5m_intraday_candles(symbol, today_str):
     try:
-        r = requests.get(url, headers=headers, params=params, timeout=8)
-        candles = r.json().get("candles", [])
-        if not candles:
-            return pd.DataFrame()
-        df_5m = pd.DataFrame(candles, columns=["timestamp", "open", "high", "low", "close", "volume"])
-        df_5m["timestamp"] = pd.to_datetime(df_5m["timestamp"], unit="s", utc=True).dt.tz_convert(IST)
-        return df_5m.sort_values("timestamp").reset_index(drop=True)
+        if broker.startswith("Upstox") and upstox_token:
+            eq_map, _ = get_upstox_instrument_maps()
+            inst_key = eq_map.get(symbol)
+            if not inst_key:
+                return pd.DataFrame()
+            encoded_key = requests.utils.quote(inst_key, safe="")
+            proto = "https://"
+            host = "api." + "upstox.com"
+            url = f"{proto}{host}/v2/historical-candle/intraday/{encoded_key}/1minute"
+            headers = {"Accept": "application/json", "Authorization": f"Bearer {upstox_token}"}
+            r = requests.get(url, headers=headers, timeout=8)
+            candles = r.json().get("data", {}).get("candles", [])
+            if not candles:
+                return pd.DataFrame()
+            df_1m = pd.DataFrame(candles, columns=["timestamp", "open", "high", "low", "close", "volume", "oi"])
+            df_1m["timestamp"] = pd.to_datetime(df_1m["timestamp"])
+            df_1m = df_1m.sort_values("timestamp").set_index("timestamp")
+            return df_1m.resample("5min").agg({
+                "open": "first",
+                "high": "max",
+                "low": "min",
+                "close": "last",
+                "volume": "sum"
+            }).dropna().reset_index()
+
+        elif not broker.startswith("Upstox"):
+            f_token = st.session_state.get("fyers_daily_token", "")
+            if not (fyers_app_id and f_token):
+                return pd.DataFrame()
+            proto = "https://"
+            host = "api-t1." + "fyers.in"
+            url = f"{proto}{host}/data/history"
+            headers = {"Authorization": f"{fyers_app_id}:{f_token}"}
+            params = {
+                "symbol": f"NSE:{symbol}-EQ",
+                "resolution": "5",
+                "date_format": "1",
+                "range_from": today_str,
+                "range_to": today_str,
+                "cont_flag": "1",
+            }
+            r = requests.get(url, headers=headers, params=params, timeout=8)
+            candles = r.json().get("candles", [])
+            if not candles:
+                return pd.DataFrame()
+            df_5m = pd.DataFrame(candles, columns=["timestamp", "open", "high", "low", "close", "volume"])
+            df_5m["timestamp"] = pd.to_datetime(df_5m["timestamp"], unit="s")
+            return df_5m.sort_values("timestamp").reset_index(drop=True)
     except Exception:
-        return pd.DataFrame()
+        pass
+    return pd.DataFrame()
 
-
-# ==========================================
-# UPDATED 5-MIN CASH ENTRY EVALUATOR
-# ==========================================
-def evaluate_cash_entry(
-    symbol: str,
-    df_5m: pd.DataFrame,
-    prev_close: float,
-    day_open: float,
-    capital_per_trade: float = 100_000.0,
-) -> dict | None:
-    if df_5m is None or len(df_5m) < 5 or prev_close <= 0:
-        return None
-
-    now_ist = datetime.now(IST)
-    t_str = now_ist.strftime("%H:%M")
-
-    # Rule 1: Entry window 09:30 to 11:00 IST
-    if not ("09:30" <= t_str <= "11:00"):
-        return None
-
-    # Rule 1: Opening gap-up <= 3.0% (and > 0%)
-    gap_pct = ((day_open - prev_close) / prev_close) * 100.0
-    if not (0.0 < gap_pct <= MAX_GAP_PCT):
+def check_updated_cash_5m_setup(df_5m):
+    if df_5m is None or len(df_5m) < 5:
         return None
 
     df = df_5m.copy()
@@ -197,163 +564,561 @@ def evaluate_cash_entry(
     df["vwap"] = (df["tp"] * df["volume"]).cumsum() / df["volume"].cumsum()
     df["turnover"] = df["close"] * df["volume"]
 
-    # Last 3 completed 5-min candles + live candle
-    impulse = df.iloc[-4]    # Preceding green impulse candle
-    pullback = df.iloc[-3]   # Low-volume red pullback candle
-    breakout = df.iloc[-2]   # Confirmed green breakout candle
+    impulse = df.iloc[-4]
+    pullback = df.iloc[-3]
+    breakout = df.iloc[-2]
     live_candle = df.iloc[-1]
 
-    # Candle colors
-    impulse_green = impulse["close"] > impulse["open"]
-    pullback_red = pullback["close"] < pullback["open"]
-    breakout_green = breakout["close"] > breakout["open"]
-    if not (impulse_green and pullback_red and breakout_green):
+    if not (impulse["close"] > impulse["open"] and pullback["close"] < pullback["open"] and breakout["close"] > breakout["open"]):
         return None
 
-    # Rule 2: Above VWAP & 20 EMA
     above_trend = (
         pullback["low"] > pullback["vwap"]
-        and breakout["close"] > breakout["vwap"]
+        and breakout["close"] > pullback["vwap"]
         and breakout["close"] > breakout["ema20"]
     )
-
-    # Rule 3 & 4: Volume contraction on pullback + expansion & ₹25L turnover on breakout
     vol_valid = (
         pullback["volume"] < impulse["volume"]
         and breakout["volume"] > pullback["volume"]
-        and breakout["turnover"] >= MIN_CANDLE_TURNOVER
+        and breakout["turnover"] >= 2_500_000
     )
-
-    # Rule 4: Breakout candle CLOSED above pullback red candle's high
     close_confirmed = breakout["close"] > pullback["high"]
 
     if not (above_trend and vol_valid and close_confirmed):
         return None
 
-    entry_price = float(live_candle["open"])
-    sl_price = float(pullback["low"])
-    risk = entry_price - sl_price
-    if risk <= 0:
-        return None
-
-    target_1 = entry_price + (2.0 * risk)
-    qty = int(capital_per_trade // entry_price)
-    if qty <= 0:
+    entry_px = float(live_candle["open"])
+    sl_px = float(pullback["low"])
+    if entry_px <= sl_px:
         return None
 
     return {
-        "symbol": symbol,
-        "gap_pct": round(gap_pct, 2),
-        "entry_price": round(entry_price, 2),
-        "sl_price": round(sl_price, 2),
-        "target_1": round(target_1, 2),
-        "qty": qty,
+        "entry": round(entry_px, 2),
+        "sl": round(sl_px, 2),
         "breakout_vol": int(breakout["volume"]),
         "pullback_vol": int(pullback["volume"]),
     }
+# 8. Sector Strengthening & Weakening Engine
+if "sector_history" not in st.session_state:
+    st.session_state.sector_history = []
 
+def compute_sector_momentum(sector_df, lookback_minutes=15, threshold=0.12):
+    now = time.time()
+    curr_map = dict(zip(sector_df["Sector"], sector_df["Avg_Chg"]))
 
-# ==========================================
-# STREAMLIT UI & SCANNER LOOP
-# ==========================================
-st.title("📈 Nifty 500 Top Gainers — 5-Min Cash Long Scanner")
+    if not st.session_state.sector_history or (now - st.session_state.sector_history[-1][0] >= 30):
+        st.session_state.sector_history.append((now, curr_map))
+        st.session_state.sector_history = [
+            snap for snap in st.session_state.sector_history if now - snap[0] <= 7200
+        ]
 
-with st.sidebar:
-    st.header("Scanner Settings")
-    feed_source = st.radio("Data Feed", ["Fyers", "Upstox"], index=0)
-    capital_per_trade = st.number_input("Capital Per Trade (₹)", min_value=10000, value=100000, step=10000)
-    auto_refresh = st.checkbox("Auto-Refresh Every 60s", value=True)
+    target_time = now - (lookback_minutes * 60)
+    past_map = min(st.session_state.sector_history, key=lambda x: abs(x[0] - target_time))[1]
 
-    st.divider()
-    st.subheader("Top 5 Watchlist Inputs")
-    st.caption("Format per line: SYMBOL,PREV_CLOSE,DAY_OPEN,UPSTOX_KEY(optional)")
-    default_watchlist = "RELIANCE,1280.0,1298.0,NSE_EQ|INE002A01018\nTCS,3850.0,3905.0,NSE_EQ|INE467B01029"
-    watchlist_raw = st.text_area("Top 5 Nifty 500 Gainers (≤3% Gap)", value=default_watchlist, height=140)
+    deltas, regimes = [], []
+    for _, row in sector_df.iterrows():
+        sec = row["Sector"]
+        avg_chg = row["Avg_Chg"]
+        delta = round(avg_chg - past_map.get(sec, avg_chg), 2)
+        deltas.append(delta)
 
-    if st.button("Send Test Telegram Alert"):
-        ok = send_telegram_alert(
-            TELEGRAM_BOT_TOKEN,
-            TELEGRAM_CHAT_ID,
-            "✅ *Test Alert:* Nifty 500 Updated Entry Scanner is LIVE!",
-        )
-        if ok:
-            st.success("Telegram test message sent!")
+        if avg_chg > 0 and delta >= threshold:
+            regimes.append("🟢 Bullish Acceleration")
+        elif avg_chg > 0 and delta <= -threshold:
+            regimes.append("🟡 Profit Booking")
+        elif avg_chg < 0 and delta <= -threshold:
+            regimes.append("🔴 Bearish Breakdown")
+        elif avg_chg < 0 and delta >= threshold:
+            regimes.append("🔵 Short Covering")
         else:
-            st.error("Failed to send. Check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Secrets.")
+            regimes.append("⚪ Sideways / Steady")
 
-tab1, tab2 = st.tabs(["🎯 Live Entry Scanner", "📒 Trade Log (Forward Test)"])
+    sector_df["Delta %"] = deltas
+    sector_df["Sector Regime"] = regimes
+    return sector_df
 
-with tab1:
-    trade_df = load_trade_log()
-    today_str = datetime.now(IST).strftime("%Y-%m-%d")
-    trades_taken_today = len(trade_df[trade_df["date"] == today_str])
+# 9. Automated Entry Trigger + 2-Trades/Day Cap + Live Outcome Tracker
+def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
+    today_str = now_ist.strftime("%Y-%m-%d")
+    time_str = now_ist.strftime("%H:%M:%S")
+    hhmm = now_ist.hour * 100 + now_ist.minute
 
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Current Time (IST)", datetime.now(IST).strftime("%H:%M:%S"))
-    col2.metric("Trades Used Today", f"{trades_taken_today} / {MAX_DAILY_TRADES}")
-    col3.metric("Entry Window", "09:30 – 11:00 IST")
+    df_log = load_trade_log()
 
-    if trades_taken_today >= MAX_DAILY_TRADES:
-        st.warning("Daily 2-trade cap reached. Scanner paused until tomorrow.")
-    else:
-        candidates = []
-        for line in watchlist_raw.strip().splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) < 3:
-                continue
-            sym = parts[0].upper()
-            prev_c = float(parts[1])
-            day_o = float(parts[2])
-            upstox_key = parts[3] if len(parts) > 3 else ""
+    if not df_log.empty:
+        str_cols = ["Date", "Trigger_Time", "Segment", "Symbol", "Direction", "Sector_Or_Tag", "Status", "Exit_Time"]
+        for col in str_cols:
+            if col in df_log.columns:
+                df_log[col] = df_log[col].fillna("").astype(str)
 
-            if feed_source == "Fyers":
-                df_5m = fetch_fyers_5m_candles(sym, FYERS_CLIENT_ID, FYERS_ACCESS_TOKEN)
-            else:
-                df_5m = fetch_upstox_5m_candles(upstox_key, UPSTOX_ACCESS_TOKEN)
+        num_cols = ["Entry", "Stop_Loss", "Target", "Capital_Used", "Max_Risk_Rs", "Exit_Price", "Net_PnL_Rs", "R_Multiple"]
+        for col in num_cols:
+            if col in df_log.columns:
+                df_log[col] = pd.to_numeric(df_log[col], errors="coerce").astype(float)
 
+    # Step A: Update OPEN trades from today using live prices
+    if not df_log.empty:
+        live_lookup = {}
+        for d_src in [df_fno, df_cash]:
+            if d_src is not None and not d_src.empty:
+                for _, r in d_src.iterrows():
+                    live_lookup[r["Symbol"]] = r
+
+        updated = False
+        for idx, row in df_log.iterrows():
+            if row["Date"] == today_str and row["Status"] == "OPEN":
+                sym = row["Symbol"]
+                if sym not in live_lookup:
+                    continue
+                q = live_lookup[sym]
+                ltp = float(q["Live LTP"])
+                d_high = float(q["Day High"])
+                d_low = float(q["Day Low"])
+                entry = float(row["Entry"])
+                sl = float(row["Stop_Loss"])
+                tgt = float(row["Target"])
+                qty = int(row["Qty"])
+                direction = row["Direction"]
+                risk_unit = abs(entry - sl) or 1.0
+
+                hit_status, exit_px = None, None
+                if direction == "LONG":
+                    if d_low <= sl or ltp <= sl:
+                        hit_status, exit_px = "SL_HIT", sl
+                    elif d_high >= tgt or ltp >= tgt:
+                        hit_status, exit_px = "TARGET_HIT", tgt
+                else:
+                    if d_high >= sl or ltp >= sl:
+                        hit_status, exit_px = "SL_HIT", sl
+                    elif d_low <= tgt or ltp <= tgt:
+                        hit_status, exit_px = "TARGET_HIT", tgt
+
+                if hit_status is None:
+                    if cutoff_11am and hhmm >= 1100:
+                        hit_status, exit_px = "11AM_EXIT", ltp
+                    elif hhmm >= 1500:
+                        hit_status, exit_px = "3PM_TIME_STOP", ltp
+
+                if hit_status:
+                    gross_pnl = (exit_px - entry) * qty if direction == "LONG" else (entry - exit_px) * qty
+                    net_pnl = round(gross_pnl - 35.0, 2)
+                    r_mult = round((exit_px - entry) / risk_unit if direction == "LONG" else (entry - exit_px) / risk_unit, 2)
+                    df_log.at[idx, "Status"] = hit_status
+                    df_log.at[idx, "Exit_Price"] = round(exit_px, 2)
+                    df_log.at[idx, "Exit_Time"] = time_str
+                    df_log.at[idx, "Net_PnL_Rs"] = net_pnl
+                    df_log.at[idx, "R_Multiple"] = r_mult
+                    updated = True
+
+                    if enable_auto_alerts:
+                        icon = "✅" if net_pnl > 0 else "❌"
+                        msg = (
+                            f"{icon} <b>TRADE CLOSED: {sym} ({row['Segment']})</b>\n"
+                            f"Outcome: <b>{hit_status}</b> @ ₹{exit_px:.2f}\n"
+                            f"Net P&L: <b>₹{net_pnl:+.2f}</b> ({r_mult:+.2f}R)"
+                        )
+                        send_telegram_message(tg_bot_token, tg_chat_id, msg)
+
+        if updated:
+            save_trade_log(df_log)
+    # Step B: 9:08 AM - 9:14 AM Pre-Open Hotlist Telegram Summary
+    if enable_auto_alerts and 908 <= hhmm <= 914 and df_preopen is not None and not df_preopen.empty:
+        pre_flag_key = f"preopen_sent_{today_str}"
+        if not st.session_state.get(pre_flag_key, False):
+            hot_pre = df_preopen[
+                (df_preopen["Gap (%)"] >= 1.5) &
+                (df_preopen["Gap (%)"] <= 6.0) &
+                (df_preopen["Turnover (₹ Cr)"] >= 1.0)
+            ].sort_values(by="Gap (%)", ascending=False).head(5)
+
+            if not hot_pre.empty:
+                lines = ["🌅 <b>9:12 AM PRE-OPEN HOTLIST (Watch After 9:20 AM)</b>\n"]
+                for _, r in hot_pre.iterrows():
+                    lines.append(f"• <b>{r['Symbol']}</b> [{r['Segment']}]: {r['Gap (%)']:+.2f}% | ₹{r['Pre/Open Price']} (₹{r['Turnover (₹ Cr)']} Cr)")
+                ok, _ = send_telegram_message(tg_bot_token, tg_chat_id, "\n".join(lines))
+                if ok:
+                    st.session_state[pre_flag_key] = True
+
+    # Step C: New Entry Trigger Engine (9:30 AM to 11:00 AM, Max 2 Trades/Day)
+    today_trades = df_log[df_log["Date"] == today_str]
+    triggered_count = len(today_trades)
+    already_traded_syms = set(today_trades["Symbol"].tolist())
+
+    if not enable_auto_alerts or triggered_count >= max_trades_per_day or not (930 <= hhmm <= 1100):
+        return df_log
+
+    candidates = []
+
+    if df_fno is not None and not df_fno.empty and "Sector_Avg_%" in df_fno.columns:
+        fno_longs = df_fno[
+            (df_fno["Chg vs Open (%)"] >= max(min_move_pct, 1.5)) &
+            (df_fno["Live LTP"] > df_fno["VWAP"]) &
+            (df_fno["Sector_Avg_%"] >= 0.4) &
+            (df_fno["OI Chg (%)"] >= 1.2) &
+            (df_fno["Rel_Turnover"] >= 1.2) &
+            (~df_fno["Symbol"].isin(already_traded_syms))
+        ].sort_values(by="Chg vs Open (%)", ascending=False)
+
+        for _, r in fno_longs.head(2).iterrows():
+            entry = float(r["Live LTP"])
+            raw_sl = max(float(r["VWAP"]) * 0.9985, entry * (1 - 0.0085))
+            sl = round(min(raw_sl, entry * 0.995), 2)
             candidates.append({
-                "symbol": sym,
-                "df_5m": df_5m,
-                "prev_close": prev_c,
-                "day_open": day_o,
+                "Segment": "FNO",
+                "Symbol": r["Symbol"],
+                "Direction": "LONG",
+                "Tag": f"{r['Sector']} | OI {r['OI Chg (%)']:+.1f}%",
+                "Entry": entry,
+                "Stop_Loss": sl,
+                "Score": float(r["Chg vs Open (%)"]) + float(r["OI Chg (%)"]) * 0.3
             })
 
-        triggered = []
-        for item in candidates[:5]:
-            sig = evaluate_cash_entry(
-                symbol=item["symbol"],
-                df_5m=item["df_5m"],
-                prev_close=item["prev_close"],
-                day_open=item["day_open"],
-                capital_per_trade=float(capital_per_trade),
-            )
-            if sig:
-                triggered.append(sig)
-                if log_new_trade(sig["symbol"], sig["entry_price"], sig["sl_price"], sig["target_1"], sig["qty"]):
-                    msg = (
-                        f"🚀 *CASH LONG TRIGGER: {sig['symbol']}*\n"
-                        f"• *Gap-Up:* +{sig['gap_pct']}%\n"
-                        f"• *Entry:* ₹{sig['entry_price']}\n"
-                        f"• *Initial SL:* ₹{sig['sl_price']}\n"
-                        f"• *Target 1 (50% @ 1:2 RR):* ₹{sig['target_1']}\n"
-                        f"• *Trail Remainder:* 5m Red Close < 20 EMA (Hard Exit 3:00 PM)\n"
-                        f"• *Qty:* {sig['qty']} | *Vol:* {sig['breakout_vol']:,} > {sig['pullback_vol']:,}"
+    if df_cash is not None and not df_cash.empty:
+        top5_cash_pool = df_cash[
+            (df_cash["Gap (%)"] > 0.0) &
+            (df_cash["Gap (%)"] <= 3.0) &
+            (df_cash["Live LTP"] > df_cash["VWAP"]) &
+            (df_cash["Turnover (₹ Cr)"] >= 5.0) &
+            (~df_cash["Symbol"].isin(already_traded_syms))
+        ].sort_values(by="Chg vs Open (%)", ascending=False).head(5)
+
+        for _, r in top5_cash_pool.iterrows():
+            df_5m = fetch_5m_intraday_candles(r["Symbol"], today_str)
+            setup = check_updated_cash_5m_setup(df_5m)
+            if setup:
+                candidates.append({
+                    "Segment": "CASH_5M_PB",
+                    "Symbol": r["Symbol"],
+                    "Direction": "LONG",
+                    "Tag": f"Gap +{r['Gap (%)']:.1f}% | 5m Confirmed PB (Vol {setup['breakout_vol']:,}>{setup['pullback_vol']:,})",
+                    "Entry": setup["entry"],
+                    "Stop_Loss": setup["sl"],
+                    "Score": float(r["Chg vs Open (%)"]) + 5.0
+                })
+
+    candidates = sorted(candidates, key=lambda x: x["Score"], reverse=True)
+
+    for cand in candidates:
+        if triggered_count >= max_trades_per_day:
+            break
+        if cand["Symbol"] in already_traded_syms:
+            continue
+
+        entry = cand["Entry"]
+        sl = cand["Stop_Loss"]
+        risk_per_share = max(entry - sl, entry * 0.003)
+        tgt = round(entry + (2.0 * risk_per_share), 2)
+
+        qty_by_risk = int(risk_per_trade_rs // risk_per_share)
+        leverage = 1.0 if cand["Segment"] == "CASH_5M_PB" else 5.0
+        max_pos_value = capital_rs * (1.0 if cand["Segment"] == "CASH_5M_PB" else 2.2)
+        qty_by_margin = int(max_pos_value // entry)
+        qty = max(1, min(qty_by_risk, qty_by_margin))
+        cap_used = round((qty * entry) / leverage, 2)
+        actual_risk = round(qty * risk_per_share, 2)
+
+        new_row = pd.DataFrame([{
+            "Date": today_str,
+            "Trigger_Time": time_str,
+            "Segment": cand["Segment"],
+            "Symbol": cand["Symbol"],
+            "Direction": cand["Direction"],
+            "Sector_Or_Tag": cand["Tag"],
+            "Entry": round(entry, 2),
+            "Stop_Loss": sl,
+            "Target": tgt,
+            "Qty": qty,
+            "Capital_Used": cap_used,
+            "Max_Risk_Rs": actual_risk,
+            "Status": "OPEN",
+            "Exit_Price": 0.0,
+            "Exit_Time": "",
+            "Net_PnL_Rs": 0.0,
+            "R_Multiple": 0.0
+        }])
+
+        df_log = pd.concat([df_log, new_row], ignore_index=True)
+        save_trade_log(df_log)
+        triggered_count += 1
+        already_traded_syms.add(cand["Symbol"])
+
+        alert_msg = (
+            f"🚨 <b>TRADE #{triggered_count}/{max_trades_per_day}: {cand['Symbol']} ({cand['Segment']})</b>\n"
+            f"Setup: {cand['Tag']}\n"
+            f"Entry: <b>₹{entry:.2f}</b>\n"
+            f"Initial SL: <b>₹{sl:.2f}</b> (-{((entry - sl)/entry)*100:.2f}%)\n"
+            f"Target 1 (50% @ 1:2 RR): <b>₹{tgt:.2f}</b> (+{((tgt - entry)/entry)*100:.2f}%)\n"
+            f"Trail Remainder: 5m Red Close &lt; 20 EMA (Hard Exit 3:00 PM)\n"
+            f"Qty: <b>{qty} shares</b> (Risk: ₹{actual_risk:.0f} | Capital: ~₹{cap_used:,.0f})"
+        )
+        send_telegram_message(tg_bot_token, tg_chat_id, alert_msg)
+
+    return df_log
+# 10. Execute Selected Broker Feed
+df, df_cash, df_preopen, indices_info, breadth, error_msg = None, None, None, {}, {}, None
+
+if broker.startswith("Upstox"):
+    if not upstox_token:
+        st.warning("👈 Open the sidebar and enter your **Upstox Access / Analytics Token**.")
+    else:
+        with st.spinner("Fetching live Upstox F&O + Nifty 500 Cash quotes..."):
+            df, df_cash, df_preopen, indices_info, breadth, error_msg = fetch_upstox_data(upstox_token)
+else:
+    f_token = st.session_state.get("fyers_daily_token", "")
+    if not (fyers_app_id and f_token):
+        st.warning("👈 Open the sidebar and complete the **3-step Fyers Daily Login**.")
+    else:
+        with st.spinner("Fetching live Fyers F&O + Nifty 500 Cash quotes..."):
+            df, df_cash, df_preopen, indices_info, breadth, error_msg = fetch_fyers_data(fyers_app_id, f_token)
+
+# 11. Render Dashboard
+if error_msg:
+    st.error(error_msg)
+elif df is not None and not df.empty:
+    ist = pytz.timezone("Asia/Kolkata")
+    now_ist = datetime.now(ist)
+    active_source = "Upstox" if broker.startswith("Upstox") else "Fyers"
+    st.caption(f"🟢 Live via **{active_source}** • Auto-refresh: 60s • Updated: {now_ist.strftime('%d %b %Y, %I:%M:%S %p IST')} • Measured vs Today's 9:15 AM Open")
+
+    b1, b2, b3, b4 = st.columns(4)
+    if "NIFTY 50" in indices_info:
+        n = indices_info["NIFTY 50"]
+        b1.metric(f"NIFTY 50 • {n['direction']}", f"{n['ltp']:,.2f}", f"{n['pts_chg']:+.2f} ({n['pct_chg']:+.2f}%)")
+    if "BANK NIFTY" in indices_info:
+        bn = indices_info["BANK NIFTY"]
+        b2.metric(f"BANK NIFTY • {bn['direction']}", f"{bn['ltp']:,.2f}", f"{bn['pts_chg']:+.2f} ({bn['pct_chg']:+.2f}%)")
+
+    fno_adv, fno_dec = breadth.get("fno_adv", 0), breadth.get("fno_dec", 0)
+    fno_bias = "🟢 Bullish" if fno_adv > fno_dec else ("🔴 Bearish" if fno_dec > fno_adv else "⚪ Neutral")
+    b3.metric(f"F&O BASKET ADV/DEC • {fno_bias}", f"🟢 {fno_adv}  |  🔴 {fno_dec}", f"Net {fno_adv - fno_dec:+d}", delta_color="off")
+
+    n500_adv, n500_dec = breadth.get("n500_adv", 0), breadth.get("n500_dec", 0)
+    n500_bias = "🟢 Bullish" if n500_adv > n500_dec else ("🔴 Bearish" if n500_dec > n500_adv else "⚪ Neutral")
+    n500_idx_txt = f" ({indices_info['NIFTY 500']['pct_chg']:+.2f}%)" if "NIFTY 500" in indices_info else ""
+    b4.metric(f"NIFTY 500 ADV/DEC{n500_idx_txt}", f"🟢 {n500_adv}  |  🔴 {n500_dec}", f"{n500_bias} • Net {n500_adv - n500_dec:+d}", delta_color="off")
+
+    sector_summary = df.groupby("Sector").agg(
+        Avg_Chg=("Chg vs Open (%)", "mean"),
+        Total_Turnover=("Turnover (₹ Cr)", "sum"),
+        Advances=("Pts vs Open", lambda x: (x > 0).sum()),
+        Declines=("Pts vs Open", lambda x: (x < 0).sum())
+    ).reset_index()
+    sector_summary["Avg_Chg"] = sector_summary["Avg_Chg"].round(2)
+    sector_summary["Total_Turnover"] = sector_summary["Total_Turnover"].round(1)
+    sector_summary = compute_sector_momentum(sector_summary, lookback_minutes=lookback_mins)
+    sector_summary = sector_summary.sort_values(by="Avg_Chg", ascending=False)
+
+    sector_regime_map = dict(zip(sector_summary["Sector"], sector_summary["Sector Regime"]))
+    sector_avg_map = dict(zip(sector_summary["Sector"], sector_summary["Avg_Chg"]))
+
+    df["Sector_Avg_Turnover"] = df.groupby("Sector")["Turnover (₹ Cr)"].transform("mean").replace(0, 1)
+    df["Rel_Turnover"] = (df["Turnover (₹ Cr)"] / df["Sector_Avg_Turnover"]).round(2)
+    df["Sector_Regime"] = df["Sector"].map(sector_regime_map)
+    df["Sector_Avg_%"] = df["Sector"].map(sector_avg_map)
+
+    df_trade_log = process_auto_triggers_and_tracking(df, df_cash, df_preopen, now_ist)
+
+    tab_scanner, tab_cash_pre, tab_tracker = st.tabs([
+        "📊 F&O Momentum & Heatmap",
+        "🚀 Cash Top 5 Gainers & 9:12 Pre-Open",
+        "🧪 10-Day Forward-Test Log (Max 2/Day)"
+    ])
+
+    # ==================== TAB 1: F&O SCANNER & HEATMAP ====================
+    with tab_scanner:
+        st.subheader(f"🏆 Sector Strengthening & Weakening Matrix ({lookback_mins}m Momentum Delta)")
+        display_sec = sector_summary[["Sector", "Sector Regime", "Avg_Chg", "Delta %", "Advances", "Declines", "Total_Turnover"]].copy()
+        display_sec.columns = ["Sector", "Sector Regime", "Avg vs Open (%)", f"{lookback_mins}m Delta (%)", "Adv (🟢)", "Dec (🔴)", "Turnover (₹ Cr)"]
+        st.dataframe(display_sec, use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.subheader("🎯 Big-Player F&O Momentum Scanner (Futures OI + Turnover + VWAP + Sector Sync)")
+
+        call_candidates = df[
+            (df["Chg vs Open (%)"] >= min_move_pct) &
+            (df["Live LTP"] > df["VWAP"]) &
+            (df["Sector_Avg_%"] > 0) &
+            (df["Rel_Turnover"] >= 1.1)
+        ].copy()
+        call_candidates["Momentum Score"] = (
+            (call_candidates["Chg vs Open (%)"] * call_candidates["Rel_Turnover"]) +
+            (call_candidates["OI Chg (%)"].clip(lower=0) * 0.25)
+        ).round(2)
+        call_candidates = call_candidates.sort_values(by="Momentum Score", ascending=False).head(6)
+
+        put_candidates = df[
+            (df["Chg vs Open (%)"] <= -min_move_pct) &
+            (df["Live LTP"] < df["VWAP"]) &
+            (df["Sector_Avg_%"] < 0) &
+            (df["Rel_Turnover"] >= 1.1)
+        ].copy()
+        put_candidates["Momentum Score"] = (
+            (put_candidates["Chg vs Open (%)"].abs() * put_candidates["Rel_Turnover"]) +
+            (put_candidates["OI Chg (%)"].clip(lower=0) * 0.25)
+        ).round(2)
+        put_candidates = put_candidates.sort_values(by="Momentum Score", ascending=False).head(6)
+
+        opt_col1, opt_col2 = st.columns(2)
+        with opt_col1:
+            st.markdown("#### 🟢 High-Momentum BULLISH (Long / CE) Candidates")
+            if call_candidates.empty:
+                st.info("No stocks currently meet all Bullish momentum + sector alignment filters.")
+            else:
+                ce_table = call_candidates[
+                    ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup", "Rel_Turnover", "Momentum Score"]
+                ].copy()
+                ce_table.columns = ["Symbol", "Sector", "LTP", "VWAP", "Chg (%)", "OI Chg (%)", "Buildup", "Turn Ratio", "Score"]
+                st.dataframe(ce_table, use_container_width=True, hide_index=True)
+
+        with opt_col2:
+            st.markdown("#### 🔴 High-Momentum BEARISH (Short / PE) Candidates")
+            if put_candidates.empty:
+                st.info("No stocks currently meet all Bearish momentum + sector alignment filters.")
+            else:
+                pe_table = put_candidates[
+                    ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup", "Rel_Turnover", "Momentum Score"]
+                ].copy()
+                pe_table.columns = ["Symbol", "Sector", "LTP", "VWAP", "Chg (%)", "OI Chg (%)", "Buildup", "Turn Ratio", "Score"]
+                st.dataframe(pe_table, use_container_width=True, hide_index=True)
+        all_flagged = pd.concat([call_candidates, put_candidates])["Symbol"].unique().tolist()
+        launcher_symbols = all_flagged if all_flagged else df.sort_values(by="Chg vs Open (%)", ascending=False)["Symbol"].tolist()
+        l1, l2, l3 = st.columns([2, 1, 1])
+        with l1:
+            launch_sym = st.selectbox("⚡ Quick-Launch Chart in External Tab:", launcher_symbols)
+        with l2:
+            st.write("")
+            fyers_url = "https://" + f"trade.fyers.in/?symbol=NSE:{launch_sym}-EQ"
+            st.link_button("📊 Open in Fyers", fyers_url, use_container_width=True)
+        with l3:
+            st.write("")
+            tv_url = "https://" + f"https://tradingview.com:{launch_sym.replace('-', '_')}"
+            st.link_button("🌐 Open in TradingView", tv_url, use_container_width=True)
+
+        st.divider()
+
+        filter_col1, filter_col2 = st.columns([2, 1])
+        with filter_col1:
+            sector_options = ["All Sectors"] + list(FNO_SECTORS.keys())
+            selected_sector = st.selectbox("🔍 Filter Gainers/Losers & Heatmap by Sector:", sector_options, index=0)
+
+        filtered_df = df.copy() if selected_sector == "All Sectors" else df[df["Sector"] == selected_sector].copy()
+
+        with filter_col2:
+            avg_sec_move = filtered_df["Chg vs Open (%)"].mean()
+            st.metric(f"{selected_sector} Avg Move", f"{avg_sec_move:+.2f}%", f"{len(filtered_df)} Stocks")
+
+        gainer_col, loser_col = st.columns(2)
+        with gainer_col:
+            st.subheader(f"🚀 Top 5 F&O Gainers ({selected_sector})")
+            top_5_gainers = filtered_df.sort_values(by="Chg vs Open (%)", ascending=False).head(5)[
+                ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup"]
+            ].reset_index(drop=True)
+            st.dataframe(top_5_gainers, use_container_width=True, hide_index=True)
+
+        with loser_col:
+            st.subheader(f"🔻 Top 5 F&O Losers ({selected_sector})")
+            top_5_losers = filtered_df.sort_values(by="Chg vs Open (%)", ascending=True).head(5)[
+                ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup"]
+            ].reset_index(drop=True)
+            st.dataframe(top_5_losers, use_container_width=True, hide_index=True)
+
+        st.divider()
+
+        st.subheader(f"🗺️ NSE F&O Heatmap — {selected_sector} (vs Today's Open)")
+        treemap_path = [px.Constant("NSE F&O"), "Sector", "Symbol"] if selected_sector == "All Sectors" else [px.Constant(selected_sector), "Symbol"]
+
+        fig = px.treemap(
+            filtered_df,
+            path=treemap_path,
+            values="Abs_Move",
+            color="Chg vs Open (%)",
+            color_continuous_scale=["#8B0000", "#FF4B4B", "#262730", "#00C853", "#006400"],
+            color_continuous_midpoint=0,
+            custom_data=["Today's Open", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup"]
+        )
+        fig.update_traces(
+            texttemplate="<b>%{label}</b><br>%{customdata[3]:+.2f}% | OI %{customdata[4]:+.1f}%",
+            hovertemplate="<b>%{label}</b><br>Open: ₹%{customdata[0]}<br>LTP: ₹%{customdata[1]}<br>VWAP: ₹%{customdata[2]}<br>Chg: %{customdata[3]:+.2f}%<br>Futures OI Chg: %{customdata[4]:+.2f}% (%{customdata[5]})<extra></extra>",
+            textfont_size=13
+        )
+        fig.update_layout(margin=dict(t=10, l=5, r=5, b=5), height=520)
+        st.plotly_chart(fig, use_container_width=True)
+
+    # ==================== TAB 2: CASH TOP 5 GAINERS & PRE-OPEN HOTLIST ====================
+    with tab_cash_pre:
+        c1, c2 = st.columns(2)
+        with c1:
+            st.subheader("🚀 Nifty 500 Cash Top 5 Gainers (≤ 3.0% Gap + 5m Pullback Watchlist)")
+            st.caption("Filtered for 0% to +3.0% opening gap-up, above VWAP, and ₹5 Cr+ turnover. Auto-triggers on 5m confirmed pullback breakout (9:30–11:00 AM).")
+            if df_cash is None or df_cash.empty:
+                st.info("Waiting for Nifty 500 cash market data...")
+            else:
+                cash_filtered = df_cash[
+                    (df_cash["Gap (%)"] > 0.0) &
+                    (df_cash["Gap (%)"] <= 3.0) &
+                    (df_cash["Live LTP"] > df_cash["VWAP"]) &
+                    (df_cash["Turnover (₹ Cr)"] >= 5.0)
+                ].sort_values(by="Chg vs Open (%)", ascending=False).head(5)
+
+                if cash_filtered.empty:
+                    st.info("No Nifty 500 cash stocks currently meet the ≤3.0% gap-up, above-VWAP & ₹5 Cr liquidity filter.")
+                else:
+                    st.dataframe(
+                        cash_filtered[["Symbol", "Gap (%)", "Live LTP", "VWAP", "Chg vs Open (%)", "Turnover (₹ Cr)"]],
+                        use_container_width=True,
+                        hide_index=True
                     )
-                    send_telegram_alert(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, msg)
-                    trades_taken_today += 1
-                    if trades_taken_today >= MAX_DAILY_TRADES:
-                        break
 
-        if triggered:
-            st.success(f"Triggered {len(triggered)} confirmed setup(s)!")
-            st.dataframe(pd.DataFrame(triggered), use_container_width=True)
+        with c2:
+            st.subheader("🌅 Pre-Open / Opening Gap Hotlist (vs Prev Close)")
+            st.caption("Captures +1.5% to +6.0% gap-ups with strong volume (best checked between 9:10 AM – 9:25 AM).")
+            if df_preopen is None or df_preopen.empty:
+                st.info("No pre-open data available yet.")
+            else:
+                pre_top = df_preopen[
+                    (df_preopen["Gap (%)"] >= 1.5) &
+                    (df_preopen["Gap (%)"] <= 6.0) &
+                    (df_preopen["Turnover (₹ Cr)"] >= 1.0)
+                ].sort_values(by="Gap (%)", ascending=False).head(8)
+
+                if pre_top.empty:
+                    st.info("No stocks currently showing +1.5% to +6.0% gap with ₹1 Cr+ turnover.")
+                else:
+                    st.dataframe(pre_top, use_container_width=True, hide_index=True)
+
+    # ==================== TAB 3: 10-DAY FORWARD-TEST SCORECARD & LOG ====================
+    with tab_tracker:
+        st.subheader(f"🧪 Forward-Test Scorecard (₹{capital_rs:,} Capital | ₹{risk_per_trade_rs}/Trade Risk | Max {max_trades_per_day}/Day)")
+        today_str = now_ist.strftime("%Y-%m-%d")
+        today_count = len(df_trade_log[df_trade_log["Date"] == today_str]) if not df_trade_log.empty else 0
+
+        if df_trade_log.empty:
+            st.info(f"No trades triggered yet. Auto-trigger window is **9:30 AM – 11:00 AM IST** (Today: {today_count}/{max_trades_per_day} trades).")
         else:
-            st.info("Scanning Top 5 Nifty 500 gainers (≤3% gap, Above VWAP/20EMA, Confirmed Breakout)...")
+            closed_df = df_trade_log[df_trade_log["Status"] != "OPEN"].copy()
+            total_trades = len(df_trade_log)
+            wins = int((closed_df["Net_PnL_Rs"].astype(float) > 0).sum()) if not closed_df.empty else 0
+            losses = int((closed_df["Net_PnL_Rs"].astype(float) < 0).sum()) if not closed_df.empty else 0
+            win_rate = round((wins / len(closed_df)) * 100, 1) if not closed_df.empty else 0.0
+            net_pnl_total = round(closed_df["Net_PnL_Rs"].astype(float).sum(), 2) if not closed_df.empty else 0.0
+            net_r_total = round(closed_df["R_Multiple"].astype(float).sum(), 2) if not closed_df.empty else 0.0
 
-with tab2:
-    st.subheader("Recorded Forward-Test Trades")
-    st.dataframe(load_trade_log(), use_container_width=True)
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("Today's Triggers", f"{today_count} / {max_trades_per_day}")
+            m2.metric("Total Signals Logged", f"{total_trades} (Closed: {len(closed_df)})")
+            m3.metric("Win Rate", f"{win_rate}%", f"{wins}W / {losses}L")
+            m4.metric("Net R-Multiple", f"{net_r_total:+.2f}R")
+            m5.metric("Net P&L (After Fees)", f"₹{net_pnl_total:+,.2f}")
 
-if auto_refresh:
-    time.sleep(60)
-    st.rerun()
+            st.dataframe(df_trade_log.iloc[::-1], use_container_width=True, hide_index=True)
+
+            dl_col1, dl_col2 = st.columns([1, 3])
+            with dl_col1:
+                st.download_button(
+                    "⬇️ Download trade_log.csv",
+                    data=df_trade_log.to_csv(index=False).encode("utf-8"),
+                    file_name="trade_log.csv",
+                    mime="text/csv",
+                    use_container_width=True
+                )
+
