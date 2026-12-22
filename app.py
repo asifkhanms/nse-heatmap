@@ -542,6 +542,18 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
 
     df_log = load_trade_log()
 
+    # Enforce proper column dtypes so pandas never blocks string/float updates
+    if not df_log.empty:
+        str_cols = ["Date", "Time", "Entry_Time", "Symbol", "Segment", "Direction", "Status", "Exit_Time", "Setup"]
+        for col in str_cols:
+            if col in df_log.columns:
+                df_log[col] = df_log[col].fillna("").astype(str)
+
+        num_cols = ["Entry", "Stop_Loss", "Target", "Exit_Price", "Net_PnL_Rs", "R_Multiple"]
+        for col in num_cols:
+            if col in df_log.columns:
+                df_log[col] = pd.to_numeric(df_log[col], errors="coerce").astype(float)
+
     # Step A: Update OPEN trades from today using live prices
     if not df_log.empty:
         live_lookup = {}
