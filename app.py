@@ -1044,7 +1044,7 @@ def compute_sector_momentum(sector_df, lookback_minutes=15, threshold=0.12):
     return sector_df
 
 
-# 9. Automated Entry Trigger + 2-Trades/Day Cap + Live Outcome Tracker
+# 9. Automated Entry Trigger + 2-Trades/Day Cap + Live Outcome Tracker (Long & Short F&O + Cash)
 def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
     today_str = now_ist.strftime("%Y-%m-%d")
     time_str = now_ist.strftime("%H:%M:%S")
@@ -1063,7 +1063,7 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
             if col in df_log.columns:
                 df_log[col] = pd.to_numeric(df_log[col], errors="coerce").astype(float)
 
-    # Step A: Update OPEN trades from today using live prices
+    # Step A: Update OPEN trades from today using live prices (handles both LONG and SHORT)
     if not df_log.empty:
         live_lookup = {}
         for d_src in [df_fno, df_cash]:
@@ -1120,7 +1120,7 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
                     if enable_auto_alerts:
                         icon = "✅" if net_pnl > 0 else "❌"
                         msg = (
-                            f"{icon} <b>TRADE CLOSED: {sym} ({row['Segment']})</b>\n"
+                            f"{icon} <b>TRADE CLOSED: {sym} [{direction}] ({row['Segment']})</b>\n"
                             f"Outcome: <b>{hit_status}</b> @ ₹{exit_px:.2f}\n"
                             f"Net P&L: <b>₹{net_pnl:+.2f}</b> ({r_mult:+.2f}R)"
                         )
@@ -1147,7 +1147,7 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
                 if ok:
                     st.session_state[pre_flag_key] = True
 
-    # Step C: New Entry Trigger Engine (9:30 AM to 11:00 AM, Max 2 Trades/Day, Confirmed by RVOL + CVD + 6-TF)
+    # Step C: New Entry Trigger Engine (9:30 AM to 11:00 AM, Max 2 Trades/Day, Long + Short F&O + Cash)
     today_trades = df_log[df_log["Date"] == today_str]
     triggered_count = len(today_trades)
     already_traded_syms = set(today_trades["Symbol"].tolist())
@@ -1158,6 +1158,7 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
     candidates = []
 
     if df_fno is not None and not df_fno.empty and "Sector_Avg_%" in df_fno.columns:
+        # 1. Bullish / Long (CE) F&O Setups
         fno_longs = df_fno[
             (df_fno["Chg vs Open (%)"] >= max(min_move_pct, 1.5)) &
             (df_fno["Live LTP"] > df_fno["VWAP"]) &
@@ -1175,13 +1176,40 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
             raw_sl = max(float(r["VWAP"]) * 0.9985, entry * (1 - 0.0085))
             sl = round(min(raw_sl, entry * 0.995), 2)
             candidates.append({
-                "Segment": "FNO",
+                "Segment": "FNO_CE",
                 "Symbol": r["Symbol"],
                 "Direction": "LONG",
                 "Tag": f"{r['Sector']} | OI {r['OI Chg (%)']:+.1f}% | RVOL {r['RVOL']}x | {r['6-TF Align']}",
                 "Entry": entry,
                 "Stop_Loss": sl,
                 "Score": float(r["Chg vs Open (%)"]) + float(r["OI Chg (%)"]) * 0.3 + float(r["RVOL"])
+            })
+
+        # 2. Bearish / Short (PE) F&O Setups (6-TF Bearish + Short Buildup + Below VWAP + Bear CVD)
+        fno_shorts = df_fno[
+            (df_fno["Chg vs Open (%)"] <= -max(min_move_pct, 1.5)) &
+            (df_fno["Live LTP"] < df_fno["VWAP"]) &
+            (df_fno["Sector_Avg_%"] <= -0.4) &
+            (df_fno["OI Chg (%)"] >= 1.2) &
+            (df_fno["Rel_Turnover"] >= 1.2) &
+            (df_fno["RVOL"] >= 1.5) &
+            (df_fno["CVD"].str.contains("BEAR", na=False)) &
+            (~df_fno["6-TF Align"].str.contains("BULL", na=False)) &
+            (~df_fno["Symbol"].isin(already_traded_syms))
+        ].sort_values(by="Chg vs Open (%)", ascending=True)
+
+        for _, r in fno_shorts.head(2).iterrows():
+            entry = float(r["Live LTP"])
+            raw_sl = min(float(r["VWAP"]) * 1.0015, entry * (1 + 0.0085))
+            sl = round(max(raw_sl, entry * 1.005), 2)
+            candidates.append({
+                "Segment": "FNO_PE",
+                "Symbol": r["Symbol"],
+                "Direction": "SHORT",
+                "Tag": f"{r['Sector']} | OI {r['OI Chg (%)']:+.1f}% | RVOL {r['RVOL']}x | {r['6-TF Align']}",
+                "Entry": entry,
+                "Stop_Loss": sl,
+                "Score": abs(float(r["Chg vs Open (%)"])) + float(r["OI Chg (%)"]) * 0.3 + float(r["RVOL"])
             })
 
     if df_cash is not None and not df_cash.empty:
@@ -1219,8 +1247,20 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
 
         entry = cand["Entry"]
         sl = cand["Stop_Loss"]
-        risk_per_share = max(entry - sl, entry * 0.003)
-        tgt = round(entry + (2.0 * risk_per_share), 2)
+        direction = cand["Direction"]
+
+        if direction == "LONG":
+            risk_per_share = max(entry - sl, entry * 0.003)
+            tgt = round(entry + (2.0 * risk_per_share), 2)
+            sl_pct_str = f"-{((entry - sl)/entry)*100:.2f}%"
+            tgt_pct_str = f"+{((tgt - entry)/entry)*100:.2f}%"
+            dir_badge = "🟢 LONG / CE"
+        else:
+            risk_per_share = max(sl - entry, entry * 0.003)
+            tgt = round(entry - (2.0 * risk_per_share), 2)
+            sl_pct_str = f"+{((sl - entry)/entry)*100:.2f}%"
+            tgt_pct_str = f"-{((entry - tgt)/entry)*100:.2f}%"
+            dir_badge = "🔴 SHORT / PE"
 
         qty_by_risk = int(risk_per_trade_rs // risk_per_share)
         leverage = 1.0 if cand["Segment"] == "CASH_5M_PB" else 5.0
@@ -1235,7 +1275,7 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
             "Trigger_Time": time_str,
             "Segment": cand["Segment"],
             "Symbol": cand["Symbol"],
-            "Direction": cand["Direction"],
+            "Direction": direction,
             "Sector_Or_Tag": cand["Tag"],
             "Entry": round(entry, 2),
             "Stop_Loss": sl,
@@ -1256,12 +1296,12 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
         already_traded_syms.add(cand["Symbol"])
 
         alert_msg = (
-            f"🚨 <b>TRADE #{triggered_count}/{max_trades_per_day}: {cand['Symbol']} ({cand['Segment']})</b>\n"
+            f"🚨 <b>TRADE #{triggered_count}/{max_trades_per_day}: {cand['Symbol']} [{dir_badge}]</b>\n"
             f"Setup: {cand['Tag']}\n"
             f"Entry: <b>₹{entry:.2f}</b>\n"
-            f"Initial SL: <b>₹{sl:.2f}</b> (-{((entry - sl)/entry)*100:.2f}%)\n"
-            f"Target 1 (50% @ 1:2 RR): <b>₹{tgt:.2f}</b> (+{((tgt - entry)/entry)*100:.2f}%)\n"
-            f"Trail Remainder: 5m Red Close &lt; 20 EMA (Hard Exit 3:00 PM)\n"
+            f"Initial SL: <b>₹{sl:.2f}</b> ({sl_pct_str})\n"
+            f"Target 1 (50% @ 1:2 RR): <b>₹{tgt:.2f}</b> ({tgt_pct_str})\n"
+            f"Trail Remainder: 5m Close vs 20 EMA (Hard Exit 3:00 PM)\n"
             f"Qty: <b>{qty} shares</b> (Risk: ₹{actual_risk:.0f} | Capital: ~₹{cap_used:,.0f})"
         )
         send_telegram_message(tg_bot_token, tg_chat_id, alert_msg)
