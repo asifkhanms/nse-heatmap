@@ -361,10 +361,58 @@ def classify_oi_buildup(pct_chg, oi_chg_pct):
         return "🟡 Long Unwinding"
     return "⚪ Neutral OI"
 
-# 6. Data Fetcher: Upstox (F&O + Nifty 500 Cash + Pre-Open + Live RVOL/CVD/6-TF)
-@st.cache_data(ttl=300)
+# 6. Data Fetcher: Upstox (Fast Parallel Top-20 6-TF + RVOL + CVD)
+from concurrent.futures import ThreadPoolExecutor
+
+
+def _enrich_top20_6tf(df_fno: pd.DataFrame, df_cash: pd.DataFrame, fetch_fn, key_lookup: dict = None):
+    """Enriches top 15 F&O movers + top 5 Cash candidates in parallel (8 threads, max 20 stocks)."""
+    top_syms = set()
+    if df_fno is not None and not df_fno.empty:
+        top_fno = df_fno.reindex(df_fno["Chg vs Open (%)"].abs().sort_values(ascending=False).index).head(15)
+        top_syms.update(top_fno["Symbol"].tolist())
+    if df_cash is not None and not df_cash.empty:
+        top_cash = (
+            df_cash[(df_cash["Gap (%)"] > 0.0) & (df_cash["Gap (%)"] <= 3.0)]
+            .sort_values(by="Chg vs Open (%)", ascending=False)
+            .head(5)
+        )
+        top_syms.update(top_cash["Symbol"].tolist())
+
+    if key_lookup is not None:
+        targets = {sym: key_lookup[sym] for sym in top_syms if sym in key_lookup}
+    else:
+        targets = {sym: sym for sym in top_syms}
+
+    if not targets:
+        return
+
+    def _worker(item):
+        sym, arg = item
+        return sym, fetch_fn(arg)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        tf_results = dict(pool.map(_worker, targets.items()))
+
+    for target_df in [df_fno, df_cash]:
+        if target_df is not None and not target_df.empty:
+            for idx, r in target_df.iterrows():
+                sym = r["Symbol"]
+                if sym in tf_results:
+                    sig = tf_results[sym]
+                    if sig["RVOL"] > 0:
+                        target_df.at[idx, "RVOL"] = sig["RVOL"]
+                    if sig["CVD"] != 0:
+                        target_df.at[idx, "CVD"] = f"{sig['CVD_Status']} ({sig['CVD']:,.0f})"
+                    target_df.at[idx, "6-TF Align"] = sig["TF_Align"]
+                    target_df.at[idx, "1D|2H|1H|30m|15m|5m"] = (
+                        f"{sig['1D']}|{sig['2H']}|{sig['1H']}|{sig['30m']}|{sig['15m']}|{sig['5m']}"
+                    )
+
+
+@st.cache_data(ttl=600)
 def fetch_upstox_6tf_signals(token: str, instrument_key: str) -> dict:
-    """Fetches Upstox historical 1m & 1D candles (cached 5m) and computes 6-TF + 5m RVOL + CVD."""
+    """Fetches Upstox historical 1m & 1D candles (cached 10m) and computes 6-TF + 5m RVOL + CVD."""
     try:
         ist = pytz.timezone("Asia/Kolkata")
         now_ist = datetime.now(ist)
@@ -376,19 +424,17 @@ def fetch_upstox_6tf_signals(token: str, instrument_key: str) -> dict:
         headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
         base_url = "https://" + "api." + "upstox.com" + "/v2/historical-candle"
 
-        # 1. Daily candles (for 1D HH/HL vs LH/LL structure)
-        r_day = requests.get(f"{base_url}/{encoded_key}/day/{to_date}/{from_date_daily}", headers=headers, timeout=8)
+        r_day = requests.get(f"{base_url}/{encoded_key}/day/{to_date}/{from_date_daily}", headers=headers, timeout=4)
         candles_day = r_day.json().get("data", {}).get("candles", []) if r_day.status_code == 200 else []
         df_daily = pd.DataFrame(candles_day, columns=["ts", "open", "high", "low", "close", "volume", "oi"])
         if not df_daily.empty:
             df_daily["ts"] = pd.to_datetime(df_daily["ts"])
             df_daily = df_daily.sort_values("ts").set_index("ts")
 
-        # 2. Historical 1m candles + today's intraday 1m candles
-        r_hist = requests.get(f"{base_url}/{encoded_key}/1minute/{to_date}/{from_date_intra}", headers=headers, timeout=8)
+        r_hist = requests.get(f"{base_url}/{encoded_key}/1minute/{to_date}/{from_date_intra}", headers=headers, timeout=4)
         candles_hist = r_hist.json().get("data", {}).get("candles", []) if r_hist.status_code == 200 else []
 
-        r_curr = requests.get(f"{base_url}/intraday/{encoded_key}/1minute", headers=headers, timeout=8)
+        r_curr = requests.get(f"{base_url}/intraday/{encoded_key}/1minute", headers=headers, timeout=4)
         candles_curr = r_curr.json().get("data", {}).get("candles", []) if r_curr.status_code == 200 else []
 
         all_1m = candles_hist + candles_curr
@@ -427,6 +473,7 @@ def fetch_upstox_data(token):
         if resp.status_code != 200:
             return None, None, None, {}, {}, f"Upstox API Error ({resp.status_code}): {resp.text}"
         combined_data.update(resp.json().get("data", {}))
+
     if "baseline_oi" not in st.session_state:
         st.session_state.baseline_oi = {}
     if "tick_cvd_tracker" not in st.session_state:
@@ -495,6 +542,7 @@ def fetch_upstox_data(token):
 
         if today_open <= 0 or ltp <= 0:
             continue
+
         pts_chg = ltp - today_open
         pct_chg = (pts_chg / today_open) * 100
         turnover_cr = round((volume * vwap) / 1e7, 2)
@@ -524,18 +572,6 @@ def fetch_upstox_data(token):
         live_cvd = round(tracker["cvd"], 0)
         cvd_tag = f"BULL ↑ ({live_cvd:,.0f})" if live_cvd > 0 else (f"BEAR ↓ ({live_cvd:,.0f})" if live_cvd < 0 else "NEUTRAL (0)")
 
-        if abs(pct_chg) >= 1.0 and symbol in eq_map:
-            tf_sig = fetch_upstox_6tf_signals(token, eq_map[symbol])
-            if tf_sig["RVOL"] > 0:
-                live_rvol = tf_sig["RVOL"]
-            if tf_sig["CVD"] != 0:
-                cvd_tag = f"{tf_sig['CVD_Status']} ({tf_sig['CVD']:,.0f})"
-            tf_align = tf_sig["TF_Align"]
-            tf_detail = f"{tf_sig['1D']}|{tf_sig['2H']}|{tf_sig['1H']}|{tf_sig['30m']}|{tf_sig['15m']}|{tf_sig['5m']}"
-        else:
-            tf_align = "SCANNING (<1%)"
-            tf_detail = "-"
-
         if symbol in n500_set:
             if pts_chg > 0:
                 n500_adv += 1
@@ -558,8 +594,8 @@ def fetch_upstox_data(token):
                 "Buildup": classify_oi_buildup(pct_chg, oi_chg_pct),
                 "RVOL": live_rvol,
                 "CVD": cvd_tag,
-                "6-TF Align": tf_align,
-                "1D|2H|1H|30m|15m|5m": tf_detail,
+                "6-TF Align": "SCANNING",
+                "1D|2H|1H|30m|15m|5m": "-",
                 "Turnover (₹ Cr)": turnover_cr,
                 "Abs_Move": max(abs(pct_chg), 0.15)
             })
@@ -576,20 +612,29 @@ def fetch_upstox_data(token):
                 "Chg vs Open (%)": round(pct_chg, 2),
                 "RVOL": live_rvol,
                 "CVD": cvd_tag,
-                "6-TF Align": tf_align,
-                "1D|2H|1H|30m|15m|5m": tf_detail,
+                "6-TF Align": "SCANNING",
+                "1D|2H|1H|30m|15m|5m": "-",
                 "Turnover (₹ Cr)": turnover_cr
             })
 
     df_fno = pd.DataFrame(fno_rows)
     df_cash = pd.DataFrame(cash_rows)
     df_preopen = pd.DataFrame(preopen_rows)
+
+    _enrich_top20_6tf(
+        df_fno,
+        df_cash,
+        fetch_fn=lambda ikey: fetch_upstox_6tf_signals(token, ikey),
+        key_lookup=eq_map,
+    )
+
     fno_adv = int((df_fno["Pts vs Open"] > 0).sum()) if not df_fno.empty else 0
     fno_dec = int((df_fno["Pts vs Open"] < 0).sum()) if not df_fno.empty else 0
     breadth = {"fno_adv": fno_adv, "fno_dec": fno_dec, "n500_adv": n500_adv, "n500_dec": n500_dec}
     return df_fno, df_cash, df_preopen, indices_info, breadth, None
 
-# 7. Cache Fyers Near-Month Futures Map & Live 6-TF Fetcher
+
+# 7. Cache Fyers Near-Month Futures Map & Fast Parallel Top-20 6-TF Fetcher
 @st.cache_data(ttl=86400)
 def get_fyers_futures_map():
     try:
@@ -606,9 +651,9 @@ def get_fyers_futures_map():
         return {}
 
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=600)
 def fetch_fyers_6tf_signals(app_id: str, access_token: str, symbol: str) -> dict:
-    """Fetches Fyers historical 5m & 1D candles (cached 5m) and computes 6-TF + RVOL + CVD."""
+    """Fetches Fyers historical 5m & 1D candles (cached 10m) and computes 6-TF + RVOL + CVD."""
     try:
         ist = pytz.timezone("Asia/Kolkata")
         now_ist = datetime.now(ist)
@@ -622,7 +667,6 @@ def fetch_fyers_6tf_signals(app_id: str, access_token: str, symbol: str) -> dict
         headers = {"Authorization": f"{app_id}:{access_token}"}
         fyers_sym = f"NSE:{symbol}-EQ"
 
-        # 1. Daily candles
         r_day = requests.get(
             url,
             headers=headers,
@@ -634,7 +678,7 @@ def fetch_fyers_6tf_signals(app_id: str, access_token: str, symbol: str) -> dict
                 "range_to": to_date,
                 "cont_flag": "1",
             },
-            timeout=8,
+            timeout=4,
         )
         c_day = r_day.json().get("candles", []) if r_day.status_code == 200 else []
         df_daily = pd.DataFrame(c_day, columns=["ts", "open", "high", "low", "close", "volume"])
@@ -642,7 +686,6 @@ def fetch_fyers_6tf_signals(app_id: str, access_token: str, symbol: str) -> dict
             df_daily["ts"] = pd.to_datetime(df_daily["ts"], unit="s", utc=True).dt.tz_convert(ist)
             df_daily = df_daily.sort_values("ts").set_index("ts")
 
-        # 2. Intraday 5m candles
         r_5m = requests.get(
             url,
             headers=headers,
@@ -654,7 +697,7 @@ def fetch_fyers_6tf_signals(app_id: str, access_token: str, symbol: str) -> dict
                 "range_to": to_date,
                 "cont_flag": "1",
             },
-            timeout=8,
+            timeout=4,
         )
         c_5m = r_5m.json().get("candles", []) if r_5m.status_code == 200 else []
         df_5m = pd.DataFrame(c_5m, columns=["ts", "open", "high", "low", "close", "volume"])
@@ -796,18 +839,6 @@ def fetch_fyers_data(app_id, access_token):
         live_cvd = round(tracker["cvd"], 0)
         cvd_tag = f"BULL ↑ ({live_cvd:,.0f})" if live_cvd > 0 else (f"BEAR ↓ ({live_cvd:,.0f})" if live_cvd < 0 else "NEUTRAL (0)")
 
-        if abs(pct_chg) >= 1.0:
-            tf_sig = fetch_fyers_6tf_signals(app_id, access_token, clean_sym)
-            if tf_sig["RVOL"] > 0:
-                live_rvol = tf_sig["RVOL"]
-            if tf_sig["CVD"] != 0:
-                cvd_tag = f"{tf_sig['CVD_Status']} ({tf_sig['CVD']:,.0f})"
-            tf_align = tf_sig["TF_Align"]
-            tf_detail = f"{tf_sig['1D']}|{tf_sig['2H']}|{tf_sig['1H']}|{tf_sig['30m']}|{tf_sig['15m']}|{tf_sig['5m']}"
-        else:
-            tf_align = "SCANNING (<1%)"
-            tf_detail = "-"
-
         if clean_sym in n500_set:
             if pts_chg > 0:
                 n500_adv += 1
@@ -830,8 +861,8 @@ def fetch_fyers_data(app_id, access_token):
                 "Buildup": classify_oi_buildup(pct_chg, oi_chg_pct),
                 "RVOL": live_rvol,
                 "CVD": cvd_tag,
-                "6-TF Align": tf_align,
-                "1D|2H|1H|30m|15m|5m": tf_detail,
+                "6-TF Align": "SCANNING",
+                "1D|2H|1H|30m|15m|5m": "-",
                 "Turnover (₹ Cr)": turnover_cr,
                 "Abs_Move": max(abs(pct_chg), 0.15)
             })
@@ -848,14 +879,22 @@ def fetch_fyers_data(app_id, access_token):
                 "Chg vs Open (%)": round(pct_chg, 2),
                 "RVOL": live_rvol,
                 "CVD": cvd_tag,
-                "6-TF Align": tf_align,
-                "1D|2H|1H|30m|15m|5m": tf_detail,
+                "6-TF Align": "SCANNING",
+                "1D|2H|1H|30m|15m|5m": "-",
                 "Turnover (₹ Cr)": turnover_cr
             })
 
     df_fno = pd.DataFrame(fno_rows)
     df_cash = pd.DataFrame(cash_rows)
     df_preopen = pd.DataFrame(preopen_rows)
+
+    _enrich_top20_6tf(
+        df_fno,
+        df_cash,
+        fetch_fn=lambda sym: fetch_fyers_6tf_signals(app_id, access_token, sym),
+        key_lookup=None,
+    )
+
     fno_adv = int((df_fno["Pts vs Open"] > 0).sum()) if not df_fno.empty else 0
     fno_dec = int((df_fno["Pts vs Open"] < 0).sum()) if not df_fno.empty else 0
     breadth = {"fno_adv": fno_adv, "fno_dec": fno_dec, "n500_adv": n500_adv, "n500_dec": n500_dec}
