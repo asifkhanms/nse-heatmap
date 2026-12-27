@@ -5,6 +5,7 @@ from datetime import datetime
 from io import StringIO
 from urllib.parse import urlparse, parse_qs
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import pytz
@@ -12,6 +13,171 @@ import requests
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
+
+# ==========================================================
+# LIVE RVOL, CVD & 6-TIMEFRAME TREND ENGINE
+# ==========================================================
+def _calc_daily_structure(df_daily: pd.DataFrame) -> int:
+    """1 = BULL (HH/HL), -1 = BEAR (LH/LL), 0 = SIDE"""
+    if df_daily is None or len(df_daily) < 15:
+        return 0
+    highs = df_daily["high"].values
+    lows = df_daily["low"].values
+
+    ph_list, pl_list = [], []
+    for i in range(3, len(df_daily) - 3):
+        if highs[i] == max(highs[i - 3 : i + 4]):
+            ph_list.append(highs[i])
+        if lows[i] == min(lows[i - 3 : i + 4]):
+            pl_list.append(lows[i])
+
+    if len(ph_list) < 2 or len(pl_list) < 2:
+        return 0
+    if ph_list[-1] > ph_list[-2] and pl_list[-1] > pl_list[-2]:
+        return 1
+    if ph_list[-1] < ph_list[-2] and pl_list[-1] < pl_list[-2]:
+        return -1
+    return 0
+
+
+def _calc_ema20_trend(df_tf: pd.DataFrame) -> int:
+    """2H & 1H logic: Close vs 20 EMA"""
+    if df_tf is None or len(df_tf) < 20:
+        return 0
+    ema20 = df_tf["close"].ewm(span=20, adjust=False).mean()
+    c = df_tf["close"].iloc[-1]
+    e = ema20.iloc[-1]
+    return 1 if c > e else (-1 if c < e else 0)
+
+
+def _calc_ltf_momentum(df_tf: pd.DataFrame) -> int:
+    """30m, 15m, 5m logic: Last 2 closed candles green/red + vs 9 EMA"""
+    if df_tf is None or len(df_tf) < 12:
+        return 0
+    ema9 = df_tf["close"].ewm(span=9, adjust=False).mean()
+    c1, o1, e1 = df_tf["close"].iloc[-2], df_tf["open"].iloc[-2], ema9.iloc[-2]
+    c2, o2 = df_tf["close"].iloc[-3], df_tf["open"].iloc[-3]
+
+    if c1 > o1 and c2 > o2 and c1 > e1:
+        return 1
+    if c1 < o1 and c2 < o2 and c1 < e1:
+        return -1
+    return 0
+
+
+def _resample_ohlcv(df_base: pd.DataFrame, rule: str) -> pd.DataFrame:
+    """Resamples 1m or 5m NSE bars anchored to 9:15 AM IST."""
+    if df_base is None or df_base.empty:
+        return pd.DataFrame()
+    return (
+        df_base.resample(rule, offset="15min")
+        .agg(
+            {
+                "open": "first",
+                "high": "max",
+                "low": "min",
+                "close": "last",
+                "volume": "sum",
+            }
+        )
+        .dropna()
+    )
+
+
+def compute_live_signals(
+    df_intraday: pd.DataFrame, df_daily: pd.DataFrame, rvol_thresh: float = 1.5
+) -> dict:
+    """Computes 6-TF alignment, 5m RVOL, and Session CVD from 9:15 AM IST."""
+    default_out = {
+        "1D": "SIDE",
+        "2H": "SIDE",
+        "1H": "SIDE",
+        "30m": "SIDE",
+        "15m": "SIDE",
+        "5m": "SIDE",
+        "TF_Align": "MIXED",
+        "RVOL": 0.0,
+        "CVD": 0.0,
+        "CVD_Status": "NEUTRAL",
+    }
+    if df_intraday is None or len(df_intraday) < 25:
+        return default_out
+
+    df_i = df_intraday.copy()
+    df_i.columns = [c.lower() for c in df_i.columns]
+    df_d = df_daily.copy() if df_daily is not None else pd.DataFrame()
+    if not df_d.empty:
+        df_d.columns = [c.lower() for c in df_d.columns]
+
+    df_5m = _resample_ohlcv(df_i, "5min")
+    df_15m = _resample_ohlcv(df_i, "15min")
+    df_30m = _resample_ohlcv(df_i, "30min")
+    df_1h = _resample_ohlcv(df_i, "60min")
+    df_2h = _resample_ohlcv(df_i, "120min")
+
+    scores = {
+        "1D": _calc_daily_structure(df_d),
+        "2H": _calc_ema20_trend(df_2h),
+        "1H": _calc_ema20_trend(df_1h),
+        "30m": _calc_ltf_momentum(df_30m),
+        "15m": _calc_ltf_momentum(df_15m),
+        "5m": _calc_ltf_momentum(df_5m),
+    }
+    label_map = {1: "BULL", -1: "BEAR", 0: "SIDE"}
+    tf_labels = {k: label_map[v] for k, v in scores.items()}
+
+    vals = list(scores.values())
+    if all(v == 1 for v in vals):
+        align_str = "ALL BULL (6/6)"
+    elif all(v == -1 for v in vals):
+        align_str = "ALL BEAR (6/6)"
+    else:
+        bull_cnt = sum(1 for v in vals if v == 1)
+        bear_cnt = sum(1 for v in vals if v == -1)
+        align_str = f"{bull_cnt}B / {bear_cnt}S"
+
+    rvol = 0.0
+    if len(df_5m) >= 20:
+        avg_vol = df_5m["volume"].iloc[-20:].mean()
+        curr_vol = df_5m["volume"].iloc[-1]
+        rvol = round(float(curr_vol / avg_vol), 2) if avg_vol > 0 else 0.0
+
+    latest_date = df_i.index[-1].date()
+    today_df = df_i[df_i.index.date == latest_date].copy()
+
+    bar_range = today_df["high"] - today_df["low"]
+    safe_range = bar_range.replace(0, np.nan)
+    buy_vol = np.where(
+        bar_range > 0,
+        today_df["volume"] * ((today_df["close"] - today_df["low"]) / safe_range),
+        np.where(today_df["close"] >= today_df["open"], today_df["volume"], 0.0),
+    )
+    sell_vol = np.where(
+        bar_range > 0,
+        today_df["volume"] * ((today_df["high"] - today_df["close"]) / safe_range),
+        np.where(today_df["close"] < today_df["open"], today_df["volume"], 0.0),
+    )
+    cum_delta = np.cumsum(buy_vol - sell_vol)
+    session_cvd = float(cum_delta[-1]) if len(cum_delta) > 0 else 0.0
+    prev_cvd = float(cum_delta[-2]) if len(cum_delta) > 1 else session_cvd
+    cvd_rising = session_cvd > prev_cvd
+
+    if session_cvd > 0 and cvd_rising:
+        cvd_status = "BULL ↑"
+    elif session_cvd < 0 and not cvd_rising:
+        cvd_status = "BEAR ↓"
+    elif session_cvd > 0 and not cvd_rising:
+        cvd_status = "PULLBACK"
+    else:
+        cvd_status = "ABSORBING"
+
+    return {
+        **tf_labels,
+        "TF_Align": align_str,
+        "RVOL": rvol,
+        "CVD": round(session_cvd, 0),
+        "CVD_Status": cvd_status,
+    }
 # 1. Page Configuration & 60-Second Auto-Refresh
 st.set_page_config(page_title="NSE F&O + Cash Momentum Scanner", layout="wide")
 st_autorefresh(interval=60_000, key="dual_broker_fno_cash_dashboard_v13")
@@ -195,7 +361,47 @@ def classify_oi_buildup(pct_chg, oi_chg_pct):
         return "🟡 Long Unwinding"
     return "⚪ Neutral OI"
 
-# 6. Data Fetcher: Upstox (F&O + Nifty 500 Cash + Pre-Open)
+# 6. Data Fetcher: Upstox (F&O + Nifty 500 Cash + Pre-Open + Live RVOL/CVD/6-TF)
+@st.cache_data(ttl=300)
+def fetch_upstox_6tf_signals(token: str, instrument_key: str) -> dict:
+    """Fetches Upstox historical 1m & 1D candles (cached 5m) and computes 6-TF + 5m RVOL + CVD."""
+    try:
+        ist = pytz.timezone("Asia/Kolkata")
+        now_ist = datetime.now(ist)
+        to_date = now_ist.strftime("%Y-%m-%d")
+        from_date_daily = (now_ist - pd.Timedelta(days=60)).strftime("%Y-%m-%d")
+        from_date_intra = (now_ist - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
+
+        encoded_key = requests.utils.quote(instrument_key, safe="")
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        base_url = "https://" + "api." + "upstox.com" + "/v2/historical-candle"
+
+        # 1. Daily candles (for 1D HH/HL vs LH/LL structure)
+        r_day = requests.get(f"{base_url}/{encoded_key}/day/{to_date}/{from_date_daily}", headers=headers, timeout=8)
+        candles_day = r_day.json().get("data", {}).get("candles", []) if r_day.status_code == 200 else []
+        df_daily = pd.DataFrame(candles_day, columns=["ts", "open", "high", "low", "close", "volume", "oi"])
+        if not df_daily.empty:
+            df_daily["ts"] = pd.to_datetime(df_daily["ts"])
+            df_daily = df_daily.sort_values("ts").set_index("ts")
+
+        # 2. Historical 1m candles + today's intraday 1m candles
+        r_hist = requests.get(f"{base_url}/{encoded_key}/1minute/{to_date}/{from_date_intra}", headers=headers, timeout=8)
+        candles_hist = r_hist.json().get("data", {}).get("candles", []) if r_hist.status_code == 200 else []
+
+        r_curr = requests.get(f"{base_url}/intraday/{encoded_key}/1minute", headers=headers, timeout=8)
+        candles_curr = r_curr.json().get("data", {}).get("candles", []) if r_curr.status_code == 200 else []
+
+        all_1m = candles_hist + candles_curr
+        df_1m = pd.DataFrame(all_1m, columns=["ts", "open", "high", "low", "close", "volume", "oi"])
+        if not df_1m.empty:
+            df_1m["ts"] = pd.to_datetime(df_1m["ts"])
+            df_1m = df_1m.drop_duplicates(subset=["ts"]).sort_values("ts").set_index("ts")
+
+        return compute_live_signals(df_intraday=df_1m, df_daily=df_daily)
+    except Exception:
+        return compute_live_signals(None, None)
+
+
 def fetch_upstox_data(token):
     eq_map, fut_map = get_upstox_instrument_maps()
     symbol_to_sector = {sym: sec for sec, syms in FNO_SECTORS.items() for sym in syms}
@@ -221,9 +427,10 @@ def fetch_upstox_data(token):
         if resp.status_code != 200:
             return None, None, None, {}, {}, f"Upstox API Error ({resp.status_code}): {resp.text}"
         combined_data.update(resp.json().get("data", {}))
-
     if "baseline_oi" not in st.session_state:
         st.session_state.baseline_oi = {}
+    if "tick_cvd_tracker" not in st.session_state:
+        st.session_state.tick_cvd_tracker = {}
 
     fut_oi_map = {}
     for resp_key, quote in combined_data.items():
@@ -288,10 +495,46 @@ def fetch_upstox_data(token):
 
         if today_open <= 0 or ltp <= 0:
             continue
-
         pts_chg = ltp - today_open
         pct_chg = (pts_chg / today_open) * 100
         turnover_cr = round((volume * vwap) / 1e7, 2)
+
+        tracker = st.session_state.tick_cvd_tracker.get(symbol)
+        if tracker is None:
+            day_rng = max(day_high - day_low, 0.05)
+            init_cvd = volume * (((ltp - day_low) - (day_high - ltp)) / day_rng)
+            tracker = {"last_vol": volume, "last_ltp": ltp, "cvd": init_cvd, "vol_history": [volume]}
+        else:
+            vol_diff = max(volume - tracker["last_vol"], 0)
+            if vol_diff > 0:
+                tracker["vol_history"].append(vol_diff)
+                tracker["vol_history"] = tracker["vol_history"][-20:]
+                if ltp > tracker["last_ltp"]:
+                    tracker["cvd"] += vol_diff
+                elif ltp < tracker["last_ltp"]:
+                    tracker["cvd"] -= vol_diff
+                else:
+                    tracker["cvd"] += vol_diff if ltp >= vwap else -vol_diff
+            tracker["last_vol"] = volume
+            tracker["last_ltp"] = ltp
+        st.session_state.tick_cvd_tracker[symbol] = tracker
+
+        vol_hist = tracker["vol_history"]
+        live_rvol = round(vol_hist[-1] / (sum(vol_hist) / len(vol_hist)), 2) if len(vol_hist) >= 3 and sum(vol_hist) > 0 else 1.0
+        live_cvd = round(tracker["cvd"], 0)
+        cvd_tag = f"BULL ↑ ({live_cvd:,.0f})" if live_cvd > 0 else (f"BEAR ↓ ({live_cvd:,.0f})" if live_cvd < 0 else "NEUTRAL (0)")
+
+        if abs(pct_chg) >= 1.0 and symbol in eq_map:
+            tf_sig = fetch_upstox_6tf_signals(token, eq_map[symbol])
+            if tf_sig["RVOL"] > 0:
+                live_rvol = tf_sig["RVOL"]
+            if tf_sig["CVD"] != 0:
+                cvd_tag = f"{tf_sig['CVD_Status']} ({tf_sig['CVD']:,.0f})"
+            tf_align = tf_sig["TF_Align"]
+            tf_detail = f"{tf_sig['1D']}|{tf_sig['2H']}|{tf_sig['1H']}|{tf_sig['30m']}|{tf_sig['15m']}|{tf_sig['5m']}"
+        else:
+            tf_align = "SCANNING (<1%)"
+            tf_detail = "-"
 
         if symbol in n500_set:
             if pts_chg > 0:
@@ -313,6 +556,10 @@ def fetch_upstox_data(token):
                 "Chg vs Open (%)": round(pct_chg, 2),
                 "OI Chg (%)": oi_chg_pct,
                 "Buildup": classify_oi_buildup(pct_chg, oi_chg_pct),
+                "RVOL": live_rvol,
+                "CVD": cvd_tag,
+                "6-TF Align": tf_align,
+                "1D|2H|1H|30m|15m|5m": tf_detail,
                 "Turnover (₹ Cr)": turnover_cr,
                 "Abs_Move": max(abs(pct_chg), 0.15)
             })
@@ -327,6 +574,10 @@ def fetch_upstox_data(token):
                 "Day Low": round(day_low, 2),
                 "VWAP": round(vwap, 2),
                 "Chg vs Open (%)": round(pct_chg, 2),
+                "RVOL": live_rvol,
+                "CVD": cvd_tag,
+                "6-TF Align": tf_align,
+                "1D|2H|1H|30m|15m|5m": tf_detail,
                 "Turnover (₹ Cr)": turnover_cr
             })
 
@@ -338,7 +589,7 @@ def fetch_upstox_data(token):
     breadth = {"fno_adv": fno_adv, "fno_dec": fno_dec, "n500_adv": n500_adv, "n500_dec": n500_dec}
     return df_fno, df_cash, df_preopen, indices_info, breadth, None
 
-# 7. Cache Fyers Near-Month Futures Map
+# 7. Cache Fyers Near-Month Futures Map & Live 6-TF Fetcher
 @st.cache_data(ttl=86400)
 def get_fyers_futures_map():
     try:
@@ -353,6 +604,69 @@ def get_fyers_futures_map():
         return dict(zip(fut_rows[13].astype(str).str.strip(), fut_rows[9].astype(str).str.strip()))
     except Exception:
         return {}
+
+
+@st.cache_data(ttl=300)
+def fetch_fyers_6tf_signals(app_id: str, access_token: str, symbol: str) -> dict:
+    """Fetches Fyers historical 5m & 1D candles (cached 5m) and computes 6-TF + RVOL + CVD."""
+    try:
+        ist = pytz.timezone("Asia/Kolkata")
+        now_ist = datetime.now(ist)
+        to_date = now_ist.strftime("%Y-%m-%d")
+        from_date_daily = (now_ist - pd.Timedelta(days=60)).strftime("%Y-%m-%d")
+        from_date_intra = (now_ist - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
+
+        proto = "https://"
+        host = "api-t1." + "fyers.in"
+        url = f"{proto}{host}/data/history"
+        headers = {"Authorization": f"{app_id}:{access_token}"}
+        fyers_sym = f"NSE:{symbol}-EQ"
+
+        # 1. Daily candles
+        r_day = requests.get(
+            url,
+            headers=headers,
+            params={
+                "symbol": fyers_sym,
+                "resolution": "D",
+                "date_format": "1",
+                "range_from": from_date_daily,
+                "range_to": to_date,
+                "cont_flag": "1",
+            },
+            timeout=8,
+        )
+        c_day = r_day.json().get("candles", []) if r_day.status_code == 200 else []
+        df_daily = pd.DataFrame(c_day, columns=["ts", "open", "high", "low", "close", "volume"])
+        if not df_daily.empty:
+            df_daily["ts"] = pd.to_datetime(df_daily["ts"], unit="s", utc=True).dt.tz_convert(ist)
+            df_daily = df_daily.sort_values("ts").set_index("ts")
+
+        # 2. Intraday 5m candles
+        r_5m = requests.get(
+            url,
+            headers=headers,
+            params={
+                "symbol": fyers_sym,
+                "resolution": "5",
+                "date_format": "1",
+                "range_from": from_date_intra,
+                "range_to": to_date,
+                "cont_flag": "1",
+            },
+            timeout=8,
+        )
+        c_5m = r_5m.json().get("candles", []) if r_5m.status_code == 200 else []
+        df_5m = pd.DataFrame(c_5m, columns=["ts", "open", "high", "low", "close", "volume"])
+        if not df_5m.empty:
+            df_5m["ts"] = pd.to_datetime(df_5m["ts"], unit="s", utc=True).dt.tz_convert(ist)
+            df_5m = df_5m.sort_values("ts").set_index("ts")
+
+        return compute_live_signals(df_intraday=df_5m, df_daily=df_daily)
+    except Exception:
+        return compute_live_signals(None, None)
+
+
 def fetch_fyers_data(app_id, access_token):
     symbol_to_sector = {sym: sec for sec, syms in FNO_SECTORS.items() for sym in syms}
     n500_syms = get_nifty500_symbols()
@@ -385,6 +699,8 @@ def fetch_fyers_data(app_id, access_token):
 
     if "baseline_oi" not in st.session_state:
         st.session_state.baseline_oi = {}
+    if "tick_cvd_tracker" not in st.session_state:
+        st.session_state.tick_cvd_tracker = {}
 
     fut_oi_map = {}
     for item in raw_items:
@@ -455,6 +771,43 @@ def fetch_fyers_data(app_id, access_token):
         pct_chg = (pts_chg / today_open) * 100
         turnover_cr = round((volume * vwap) / 1e7, 2)
 
+        tracker = st.session_state.tick_cvd_tracker.get(clean_sym)
+        if tracker is None:
+            day_rng = max(day_high - day_low, 0.05)
+            init_cvd = volume * (((ltp - day_low) - (day_high - ltp)) / day_rng)
+            tracker = {"last_vol": volume, "last_ltp": ltp, "cvd": init_cvd, "vol_history": [volume]}
+        else:
+            vol_diff = max(volume - tracker["last_vol"], 0)
+            if vol_diff > 0:
+                tracker["vol_history"].append(vol_diff)
+                tracker["vol_history"] = tracker["vol_history"][-20:]
+                if ltp > tracker["last_ltp"]:
+                    tracker["cvd"] += vol_diff
+                elif ltp < tracker["last_ltp"]:
+                    tracker["cvd"] -= vol_diff
+                else:
+                    tracker["cvd"] += vol_diff if ltp >= vwap else -vol_diff
+            tracker["last_vol"] = volume
+            tracker["last_ltp"] = ltp
+        st.session_state.tick_cvd_tracker[clean_sym] = tracker
+
+        vol_hist = tracker["vol_history"]
+        live_rvol = round(vol_hist[-1] / (sum(vol_hist) / len(vol_hist)), 2) if len(vol_hist) >= 3 and sum(vol_hist) > 0 else 1.0
+        live_cvd = round(tracker["cvd"], 0)
+        cvd_tag = f"BULL ↑ ({live_cvd:,.0f})" if live_cvd > 0 else (f"BEAR ↓ ({live_cvd:,.0f})" if live_cvd < 0 else "NEUTRAL (0)")
+
+        if abs(pct_chg) >= 1.0:
+            tf_sig = fetch_fyers_6tf_signals(app_id, access_token, clean_sym)
+            if tf_sig["RVOL"] > 0:
+                live_rvol = tf_sig["RVOL"]
+            if tf_sig["CVD"] != 0:
+                cvd_tag = f"{tf_sig['CVD_Status']} ({tf_sig['CVD']:,.0f})"
+            tf_align = tf_sig["TF_Align"]
+            tf_detail = f"{tf_sig['1D']}|{tf_sig['2H']}|{tf_sig['1H']}|{tf_sig['30m']}|{tf_sig['15m']}|{tf_sig['5m']}"
+        else:
+            tf_align = "SCANNING (<1%)"
+            tf_detail = "-"
+
         if clean_sym in n500_set:
             if pts_chg > 0:
                 n500_adv += 1
@@ -475,6 +828,10 @@ def fetch_fyers_data(app_id, access_token):
                 "Chg vs Open (%)": round(pct_chg, 2),
                 "OI Chg (%)": oi_chg_pct,
                 "Buildup": classify_oi_buildup(pct_chg, oi_chg_pct),
+                "RVOL": live_rvol,
+                "CVD": cvd_tag,
+                "6-TF Align": tf_align,
+                "1D|2H|1H|30m|15m|5m": tf_detail,
                 "Turnover (₹ Cr)": turnover_cr,
                 "Abs_Move": max(abs(pct_chg), 0.15)
             })
@@ -489,6 +846,10 @@ def fetch_fyers_data(app_id, access_token):
                 "Day Low": round(day_low, 2),
                 "VWAP": round(vwap, 2),
                 "Chg vs Open (%)": round(pct_chg, 2),
+                "RVOL": live_rvol,
+                "CVD": cvd_tag,
+                "6-TF Align": tf_align,
+                "1D|2H|1H|30m|15m|5m": tf_detail,
                 "Turnover (₹ Cr)": turnover_cr
             })
 
@@ -499,6 +860,8 @@ def fetch_fyers_data(app_id, access_token):
     fno_dec = int((df_fno["Pts vs Open"] < 0).sum()) if not df_fno.empty else 0
     breadth = {"fno_adv": fno_adv, "fno_dec": fno_dec, "n500_adv": n500_adv, "n500_dec": n500_dec}
     return df_fno, df_cash, df_preopen, indices_info, breadth, None
+
+
 # 7B. 5-Minute Intraday Candle Fetcher & Updated Cash Entry Evaluator
 def fetch_5m_intraday_candles(symbol, today_str):
     try:
@@ -554,6 +917,7 @@ def fetch_5m_intraday_candles(symbol, today_str):
         pass
     return pd.DataFrame()
 
+
 def check_updated_cash_5m_setup(df_5m):
     if df_5m is None or len(df_5m) < 5:
         return None
@@ -598,9 +962,12 @@ def check_updated_cash_5m_setup(df_5m):
         "breakout_vol": int(breakout["volume"]),
         "pullback_vol": int(pullback["volume"]),
     }
+
+
 # 8. Sector Strengthening & Weakening Engine
 if "sector_history" not in st.session_state:
     st.session_state.sector_history = []
+
 
 def compute_sector_momentum(sector_df, lookback_minutes=15, threshold=0.12):
     now = time.time()
@@ -636,6 +1003,7 @@ def compute_sector_momentum(sector_df, lookback_minutes=15, threshold=0.12):
     sector_df["Delta %"] = deltas
     sector_df["Sector Regime"] = regimes
     return sector_df
+
 
 # 9. Automated Entry Trigger + 2-Trades/Day Cap + Live Outcome Tracker
 def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
@@ -721,6 +1089,7 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
 
         if updated:
             save_trade_log(df_log)
+
     # Step B: 9:08 AM - 9:14 AM Pre-Open Hotlist Telegram Summary
     if enable_auto_alerts and 908 <= hhmm <= 914 and df_preopen is not None and not df_preopen.empty:
         pre_flag_key = f"preopen_sent_{today_str}"
@@ -739,7 +1108,7 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
                 if ok:
                     st.session_state[pre_flag_key] = True
 
-    # Step C: New Entry Trigger Engine (9:30 AM to 11:00 AM, Max 2 Trades/Day)
+    # Step C: New Entry Trigger Engine (9:30 AM to 11:00 AM, Max 2 Trades/Day, Confirmed by RVOL + CVD + 6-TF)
     today_trades = df_log[df_log["Date"] == today_str]
     triggered_count = len(today_trades)
     already_traded_syms = set(today_trades["Symbol"].tolist())
@@ -756,6 +1125,9 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
             (df_fno["Sector_Avg_%"] >= 0.4) &
             (df_fno["OI Chg (%)"] >= 1.2) &
             (df_fno["Rel_Turnover"] >= 1.2) &
+            (df_fno["RVOL"] >= 1.5) &
+            (df_fno["CVD"].str.contains("BULL", na=False)) &
+            (~df_fno["6-TF Align"].str.contains("BEAR", na=False)) &
             (~df_fno["Symbol"].isin(already_traded_syms))
         ].sort_values(by="Chg vs Open (%)", ascending=False)
 
@@ -767,10 +1139,10 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
                 "Segment": "FNO",
                 "Symbol": r["Symbol"],
                 "Direction": "LONG",
-                "Tag": f"{r['Sector']} | OI {r['OI Chg (%)']:+.1f}%",
+                "Tag": f"{r['Sector']} | OI {r['OI Chg (%)']:+.1f}% | RVOL {r['RVOL']}x | {r['6-TF Align']}",
                 "Entry": entry,
                 "Stop_Loss": sl,
-                "Score": float(r["Chg vs Open (%)"]) + float(r["OI Chg (%)"]) * 0.3
+                "Score": float(r["Chg vs Open (%)"]) + float(r["OI Chg (%)"]) * 0.3 + float(r["RVOL"])
             })
 
     if df_cash is not None and not df_cash.empty:
@@ -779,6 +1151,8 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
             (df_cash["Gap (%)"] <= 3.0) &
             (df_cash["Live LTP"] > df_cash["VWAP"]) &
             (df_cash["Turnover (₹ Cr)"] >= 5.0) &
+            (df_cash["RVOL"] >= 1.5) &
+            (df_cash["CVD"].str.contains("BULL", na=False)) &
             (~df_cash["Symbol"].isin(already_traded_syms))
         ].sort_values(by="Chg vs Open (%)", ascending=False).head(5)
 
@@ -790,10 +1164,10 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
                     "Segment": "CASH_5M_PB",
                     "Symbol": r["Symbol"],
                     "Direction": "LONG",
-                    "Tag": f"Gap +{r['Gap (%)']:.1f}% | 5m Confirmed PB (Vol {setup['breakout_vol']:,}>{setup['pullback_vol']:,})",
+                    "Tag": f"Gap +{r['Gap (%)']:.1f}% | RVOL {r['RVOL']}x | {r['6-TF Align']} | 5m PB",
                     "Entry": setup["entry"],
                     "Stop_Loss": setup["sl"],
-                    "Score": float(r["Chg vs Open (%)"]) + 5.0
+                    "Score": float(r["Chg vs Open (%)"]) + 5.0 + float(r["RVOL"])
                 })
 
     candidates = sorted(candidates, key=lambda x: x["Score"], reverse=True)
@@ -854,6 +1228,8 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
         send_telegram_message(tg_bot_token, tg_chat_id, alert_msg)
 
     return df_log
+
+
 # 10. Execute Selected Broker Feed
 df, df_cash, df_preopen, indices_info, breadth, error_msg = None, None, None, {}, {}, None
 
@@ -932,7 +1308,7 @@ elif df is not None and not df.empty:
         st.dataframe(display_sec, use_container_width=True, hide_index=True)
 
         st.divider()
-        st.subheader("🎯 Big-Player F&O Momentum Scanner (Futures OI + Turnover + VWAP + Sector Sync)")
+        st.subheader("🎯 Big-Player F&O Momentum Scanner (Futures OI + RVOL + CVD + 6-TF Sync)")
 
         call_candidates = df[
             (df["Chg vs Open (%)"] >= min_move_pct) &
@@ -942,7 +1318,8 @@ elif df is not None and not df.empty:
         ].copy()
         call_candidates["Momentum Score"] = (
             (call_candidates["Chg vs Open (%)"] * call_candidates["Rel_Turnover"]) +
-            (call_candidates["OI Chg (%)"].clip(lower=0) * 0.25)
+            (call_candidates["OI Chg (%)"].clip(lower=0) * 0.25) +
+            (call_candidates["RVOL"] * 0.5)
         ).round(2)
         call_candidates = call_candidates.sort_values(by="Momentum Score", ascending=False).head(6)
 
@@ -954,7 +1331,8 @@ elif df is not None and not df.empty:
         ].copy()
         put_candidates["Momentum Score"] = (
             (put_candidates["Chg vs Open (%)"].abs() * put_candidates["Rel_Turnover"]) +
-            (put_candidates["OI Chg (%)"].clip(lower=0) * 0.25)
+            (put_candidates["OI Chg (%)"].clip(lower=0) * 0.25) +
+            (put_candidates["RVOL"] * 0.5)
         ).round(2)
         put_candidates = put_candidates.sort_values(by="Momentum Score", ascending=False).head(6)
 
@@ -965,9 +1343,9 @@ elif df is not None and not df.empty:
                 st.info("No stocks currently meet all Bullish momentum + sector alignment filters.")
             else:
                 ce_table = call_candidates[
-                    ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup", "Rel_Turnover", "Momentum Score"]
+                    ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup", "RVOL", "CVD", "6-TF Align", "1D|2H|1H|30m|15m|5m", "Momentum Score"]
                 ].copy()
-                ce_table.columns = ["Symbol", "Sector", "LTP", "VWAP", "Chg (%)", "OI Chg (%)", "Buildup", "Turn Ratio", "Score"]
+                ce_table.columns = ["Symbol", "Sector", "LTP", "VWAP", "Chg (%)", "OI Chg (%)", "Buildup", "RVOL", "CVD", "6-TF", "1D|2H|1H|30m|15m|5m", "Score"]
                 st.dataframe(ce_table, use_container_width=True, hide_index=True)
 
         with opt_col2:
@@ -976,10 +1354,11 @@ elif df is not None and not df.empty:
                 st.info("No stocks currently meet all Bearish momentum + sector alignment filters.")
             else:
                 pe_table = put_candidates[
-                    ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup", "Rel_Turnover", "Momentum Score"]
+                    ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup", "RVOL", "CVD", "6-TF Align", "1D|2H|1H|30m|15m|5m", "Momentum Score"]
                 ].copy()
-                pe_table.columns = ["Symbol", "Sector", "LTP", "VWAP", "Chg (%)", "OI Chg (%)", "Buildup", "Turn Ratio", "Score"]
+                pe_table.columns = ["Symbol", "Sector", "LTP", "VWAP", "Chg (%)", "OI Chg (%)", "Buildup", "RVOL", "CVD", "6-TF", "1D|2H|1H|30m|15m|5m", "Score"]
                 st.dataframe(pe_table, use_container_width=True, hide_index=True)
+
         all_flagged = pd.concat([call_candidates, put_candidates])["Symbol"].unique().tolist()
         launcher_symbols = all_flagged if all_flagged else df.sort_values(by="Chg vs Open (%)", ascending=False)["Symbol"].tolist()
         l1, l2, l3 = st.columns([2, 1, 1])
@@ -991,7 +1370,7 @@ elif df is not None and not df.empty:
             st.link_button("📊 Open in Fyers", fyers_url, use_container_width=True)
         with l3:
             st.write("")
-            tv_url = "https://" + f"https://tradingview.com:{launch_sym.replace('-', '_')}"
+            tv_url = "https://" + f"www.tradingview.com/chart/?symbol=NSE:{launch_sym.replace('-', '_')}"
             st.link_button("🌐 Open in TradingView", tv_url, use_container_width=True)
 
         st.divider()
@@ -1011,14 +1390,14 @@ elif df is not None and not df.empty:
         with gainer_col:
             st.subheader(f"🚀 Top 5 F&O Gainers ({selected_sector})")
             top_5_gainers = filtered_df.sort_values(by="Chg vs Open (%)", ascending=False).head(5)[
-                ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup"]
+                ["Symbol", "Sector", "Live LTP", "Chg vs Open (%)", "OI Chg (%)", "Buildup", "RVOL", "CVD", "6-TF Align"]
             ].reset_index(drop=True)
             st.dataframe(top_5_gainers, use_container_width=True, hide_index=True)
 
         with loser_col:
             st.subheader(f"🔻 Top 5 F&O Losers ({selected_sector})")
             top_5_losers = filtered_df.sort_values(by="Chg vs Open (%)", ascending=True).head(5)[
-                ["Symbol", "Sector", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup"]
+                ["Symbol", "Sector", "Live LTP", "Chg vs Open (%)", "OI Chg (%)", "Buildup", "RVOL", "CVD", "6-TF Align"]
             ].reset_index(drop=True)
             st.dataframe(top_5_losers, use_container_width=True, hide_index=True)
 
@@ -1034,11 +1413,11 @@ elif df is not None and not df.empty:
             color="Chg vs Open (%)",
             color_continuous_scale=["#8B0000", "#FF4B4B", "#262730", "#00C853", "#006400"],
             color_continuous_midpoint=0,
-            custom_data=["Today's Open", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup"]
+            custom_data=["Today's Open", "Live LTP", "VWAP", "Chg vs Open (%)", "OI Chg (%)", "Buildup", "RVOL", "6-TF Align"]
         )
         fig.update_traces(
             texttemplate="<b>%{label}</b><br>%{customdata[3]:+.2f}% | OI %{customdata[4]:+.1f}%",
-            hovertemplate="<b>%{label}</b><br>Open: ₹%{customdata[0]}<br>LTP: ₹%{customdata[1]}<br>VWAP: ₹%{customdata[2]}<br>Chg: %{customdata[3]:+.2f}%<br>Futures OI Chg: %{customdata[4]:+.2f}% (%{customdata[5]})<extra></extra>",
+            hovertemplate="<b>%{label}</b><br>Open: ₹%{customdata[0]}<br>LTP: ₹%{customdata[1]}<br>VWAP: ₹%{customdata[2]}<br>Chg: %{customdata[3]:+.2f}%<br>Futures OI Chg: %{customdata[4]:+.2f}% (%{customdata[5]})<br>RVOL: %{customdata[6]}x | 6-TF: %{customdata[7]}<extra></extra>",
             textfont_size=13
         )
         fig.update_layout(margin=dict(t=10, l=5, r=5, b=5), height=520)
@@ -1064,7 +1443,7 @@ elif df is not None and not df.empty:
                     st.info("No Nifty 500 cash stocks currently meet the ≤3.0% gap-up, above-VWAP & ₹5 Cr liquidity filter.")
                 else:
                     st.dataframe(
-                        cash_filtered[["Symbol", "Gap (%)", "Live LTP", "VWAP", "Chg vs Open (%)", "Turnover (₹ Cr)"]],
+                        cash_filtered[["Symbol", "Gap (%)", "Live LTP", "VWAP", "Chg vs Open (%)", "RVOL", "CVD", "6-TF Align", "1D|2H|1H|30m|15m|5m", "Turnover (₹ Cr)"]],
                         use_container_width=True,
                         hide_index=True
                     )
@@ -1121,4 +1500,3 @@ elif df is not None and not df.empty:
                     mime="text/csv",
                     use_container_width=True
                 )
-
