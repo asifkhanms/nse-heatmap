@@ -1248,8 +1248,6 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
                 "Score": abs(float(r["Chg vs Open (%)"])) + float(r["OI Chg (%)"]) * 0.3 + float(r["RVOL"])
             })
 
-                })
-
     if df_cash is not None and not df_cash.empty:
         preopen_syms = set()
         if df_preopen is not None and not df_preopen.empty:
