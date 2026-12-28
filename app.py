@@ -13,7 +13,6 @@ import requests
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
-
 # ==========================================================
 # LIVE RVOL, CVD & 6-TIMEFRAME TREND ENGINE
 # ==========================================================
@@ -83,11 +82,10 @@ def _resample_ohlcv(df_base: pd.DataFrame, rule: str) -> pd.DataFrame:
         .dropna()
     )
 
-
 def compute_live_signals(
-    df_intraday: pd.DataFrame, df_daily: pd.DataFrame, rvol_thresh: float = 1.5
+    df_intraday: pd.DataFrame, df_daily: pd.DataFrame, rvol_thresh: float = 1.5, max_drop_52w: float = 25.0
 ) -> dict:
-    """Computes 6-TF alignment, 5m RVOL, and Session CVD from 9:15 AM IST."""
+    """Computes 6-TF alignment, 52W High proximity, Banner Gate, 5m RVOL, and Session CVD."""
     default_out = {
         "1D": "SIDE",
         "2H": "SIDE",
@@ -96,6 +94,8 @@ def compute_live_signals(
         "15m": "SIDE",
         "5m": "SIDE",
         "TF_Align": "MIXED",
+        "Drop_52W_%": 99.0,
+        "Banner_Gate": False,
         "RVOL": 0.0,
         "CVD": 0.0,
         "CVD_Status": "NEUTRAL",
@@ -108,6 +108,14 @@ def compute_live_signals(
     df_d = df_daily.copy() if df_daily is not None else pd.DataFrame()
     if not df_d.empty:
         df_d.columns = [c.lower() for c in df_d.columns]
+
+    # 52-Week High Proximity Check
+    drop_52w_pct = 99.0
+    if not df_d.empty and len(df_d) >= 10:
+        high_52w = float(df_d["high"].tail(252).max())
+        curr_px = float(df_i["close"].iloc[-1])
+        if high_52w > 0:
+            drop_52w_pct = round(((high_52w - curr_px) / high_52w) * 100.0, 2)
 
     df_5m = _resample_ohlcv(df_i, "5min")
     df_15m = _resample_ohlcv(df_i, "15min")
@@ -125,6 +133,14 @@ def compute_live_signals(
     }
     label_map = {1: "BULL", -1: "BEAR", 0: "SIDE"}
     tf_labels = {k: label_map[v] for k, v in scores.items()}
+
+    # Mandatory Trend Banner Gate: Within 25% of 52W High + 1D BULL + 1H BULL + 15m BULL
+    banner_gate = bool(
+        (drop_52w_pct <= max_drop_52w)
+        and (scores["1D"] == 1)
+        and (scores["1H"] == 1)
+        and (scores["15m"] == 1)
+    )
 
     vals = list(scores.values())
     if all(v == 1 for v in vals):
@@ -174,10 +190,13 @@ def compute_live_signals(
     return {
         **tf_labels,
         "TF_Align": align_str,
+        "Drop_52W_%": drop_52w_pct,
+        "Banner_Gate": banner_gate,
         "RVOL": rvol,
         "CVD": round(session_cvd, 0),
         "CVD_Status": cvd_status,
     }
+
 # 1. Page Configuration & 60-Second Auto-Refresh
 st.set_page_config(page_title="NSE F&O + Cash Momentum Scanner", layout="wide")
 st_autorefresh(interval=60_000, key="dual_broker_fno_cash_dashboard_v13")
@@ -366,16 +385,20 @@ from concurrent.futures import ThreadPoolExecutor
 
 
 def _enrich_top20_6tf(df_fno: pd.DataFrame, df_cash: pd.DataFrame, fetch_fn, key_lookup: dict = None):
-    """Enriches top 15 F&O movers + top 5 Cash candidates in parallel (8 threads, max 20 stocks)."""
+    """Enriches top 15 F&O movers + top 10 Cash candidates (>₹150) in parallel."""
     top_syms = set()
     if df_fno is not None and not df_fno.empty:
         top_fno = df_fno.reindex(df_fno["Chg vs Open (%)"].abs().sort_values(ascending=False).index).head(15)
         top_syms.update(top_fno["Symbol"].tolist())
     if df_cash is not None and not df_cash.empty:
         top_cash = (
-            df_cash[(df_cash["Gap (%)"] > 0.0) & (df_cash["Gap (%)"] <= 3.0)]
+            df_cash[
+                (df_cash["Live LTP"] > 150.0) &
+                (df_cash["Gap (%)"] > 0.0) &
+                (df_cash["Gap (%)"] <= 3.0)
+            ]
             .sort_values(by="Chg vs Open (%)", ascending=False)
-            .head(5)
+            .head(10)
         )
         top_syms.update(top_cash["Symbol"].tolist())
 
@@ -408,6 +431,10 @@ def _enrich_top20_6tf(df_fno: pd.DataFrame, df_cash: pd.DataFrame, fetch_fn, key
                     target_df.at[idx, "1D|2H|1H|30m|15m|5m"] = (
                         f"{sig['1D']}|{sig['2H']}|{sig['1H']}|{sig['30m']}|{sig['15m']}|{sig['5m']}"
                     )
+                    if "52W Drop (%)" in target_df.columns:
+                        target_df.at[idx, "52W Drop (%)"] = sig.get("Drop_52W_%", 99.0)
+                    if "Banner Gate" in target_df.columns:
+                        target_df.at[idx, "Banner Gate"] = "✅ READY" if sig.get("Banner_Gate", False) else "🔒 LOCKED"
 
 
 @st.cache_data(ttl=600)
@@ -417,7 +444,7 @@ def fetch_upstox_6tf_signals(token: str, instrument_key: str) -> dict:
         ist = pytz.timezone("Asia/Kolkata")
         now_ist = datetime.now(ist)
         to_date = now_ist.strftime("%Y-%m-%d")
-        from_date_daily = (now_ist - pd.Timedelta(days=60)).strftime("%Y-%m-%d")
+        from_date_daily = (now_ist - pd.Timedelta(days=370)).strftime("%Y-%m-%d")
         from_date_intra = (now_ist - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
 
         encoded_key = requests.utils.quote(instrument_key, safe="")
@@ -613,7 +640,10 @@ def fetch_upstox_data(token):
                 "RVOL": live_rvol,
                 "CVD": cvd_tag,
                 "6-TF Align": "SCANNING",
-                "1D|2H|1H|30m|15m|5m": "-",
+                "1D|2H|1H|30m|15m|5m": "-", 
+                "52W Drop (%)": 99.0,
+                "Banner Gate": "SCANNING",
+
                 "Turnover (₹ Cr)": turnover_cr
             })
 
@@ -658,7 +688,7 @@ def fetch_fyers_6tf_signals(app_id: str, access_token: str, symbol: str) -> dict
         ist = pytz.timezone("Asia/Kolkata")
         now_ist = datetime.now(ist)
         to_date = now_ist.strftime("%Y-%m-%d")
-        from_date_daily = (now_ist - pd.Timedelta(days=60)).strftime("%Y-%m-%d")
+        from_date_daily = (now_ist - pd.Timedelta(days=370)).strftime("%Y-%m-%d")
         from_date_intra = (now_ist - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
 
         proto = "https://"
@@ -881,6 +911,8 @@ def fetch_fyers_data(app_id, access_token):
                 "CVD": cvd_tag,
                 "6-TF Align": "SCANNING",
                 "1D|2H|1H|30m|15m|5m": "-",
+                 "52W Drop (%)": 99.0,
+                "Banner Gate": "SCANNING",
                 "Turnover (₹ Cr)": turnover_cr
             })
 
@@ -957,11 +989,12 @@ def fetch_5m_intraday_candles(symbol, today_str):
     return pd.DataFrame()
 
 
-def check_updated_cash_5m_setup(df_5m):
-    if df_5m is None or len(df_5m) < 5:
+def check_updated_cash_5m_setup(df_5m, banner_gate_ready: bool = False):
+    if not banner_gate_ready or df_5m is None or len(df_5m) < 5:
         return None
 
     df = df_5m.copy()
+    df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
     df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
     df["tp"] = (df["high"] + df["low"] + df["close"]) / 3.0
     df["vwap"] = (df["tp"] * df["volume"]).cumsum() / df["volume"].cumsum()
@@ -972,12 +1005,14 @@ def check_updated_cash_5m_setup(df_5m):
     breakout = df.iloc[-2]
     live_candle = df.iloc[-1]
 
+    # Impulse green -> Pullback red (allowed below VWAP) -> Breakout green
     if not (impulse["close"] > impulse["open"] and pullback["close"] < pullback["open"] and breakout["close"] > breakout["open"]):
         return None
 
-    above_trend = (
-        pullback["low"] > pullback["vwap"]
-        and breakout["close"] > pullback["vwap"]
+    # Breakout candle must reclaim and close ABOVE VWAP, 5m 9 EMA, and 5m 20 EMA
+    reclaim_and_trend = (
+        breakout["close"] > breakout["vwap"]
+        and breakout["close"] > breakout["ema9"]
         and breakout["close"] > breakout["ema20"]
     )
     vol_valid = (
@@ -987,7 +1022,7 @@ def check_updated_cash_5m_setup(df_5m):
     )
     close_confirmed = breakout["close"] > pullback["high"]
 
-    if not (above_trend and vol_valid and close_confirmed):
+    if not (reclaim_and_trend and vol_valid and close_confirmed):
         return None
 
     entry_px = float(live_candle["open"])
@@ -1001,6 +1036,7 @@ def check_updated_cash_5m_setup(df_5m):
         "breakout_vol": int(breakout["volume"]),
         "pullback_vol": int(pullback["volume"]),
     }
+
 
 
 # 8. Sector Strengthening & Weakening Engine
@@ -1212,30 +1248,46 @@ def process_auto_triggers_and_tracking(df_fno, df_cash, df_preopen, now_ist):
                 "Score": abs(float(r["Chg vs Open (%)"])) + float(r["OI Chg (%)"]) * 0.3 + float(r["RVOL"])
             })
 
-    if df_cash is not None and not df_cash.empty:
-        top5_cash_pool = df_cash[
+        if df_cash is not None and not df_cash.empty:
+        preopen_syms = set()
+        if df_preopen is not None and not df_preopen.empty:
+            preopen_syms = set(
+                df_preopen[
+                    (df_preopen["Gap (%)"] > 0.0) & (df_preopen["Gap (%)"] <= 3.0)
+                ]["Symbol"].tolist()
+            )
+
+        top10_cash_pool = df_cash[
+            (df_cash["Live LTP"] > 150.0) &
             (df_cash["Gap (%)"] > 0.0) &
             (df_cash["Gap (%)"] <= 3.0) &
             (df_cash["Live LTP"] > df_cash["VWAP"]) &
             (df_cash["Turnover (₹ Cr)"] >= 5.0) &
-            (df_cash["RVOL"] >= 1.5) &
-            (df_cash["CVD"].str.contains("BULL", na=False)) &
+            (df_cash["Banner Gate"] == "✅ READY") &
             (~df_cash["Symbol"].isin(already_traded_syms))
-        ].sort_values(by="Chg vs Open (%)", ascending=False).head(5)
+        ].copy()
 
-        for _, r in top5_cash_pool.iterrows():
-            df_5m = fetch_5m_intraday_candles(r["Symbol"], today_str)
-            setup = check_updated_cash_5m_setup(df_5m)
-            if setup:
-                candidates.append({
-                    "Segment": "CASH_5M_PB",
-                    "Symbol": r["Symbol"],
-                    "Direction": "LONG",
-                    "Tag": f"Gap +{r['Gap (%)']:.1f}% | RVOL {r['RVOL']}x | {r['6-TF Align']} | 5m PB",
-                    "Entry": setup["entry"],
-                    "Stop_Loss": setup["sl"],
-                    "Score": float(r["Chg vs Open (%)"]) + 5.0 + float(r["RVOL"])
-                })
+        if not top10_cash_pool.empty:
+            top10_cash_pool["PreOpen_Pref"] = np.where(top10_cash_pool["Symbol"].isin(preopen_syms), 1, 2)
+            top10_cash_pool = top10_cash_pool.sort_values(
+                by=["PreOpen_Pref", "Chg vs Open (%)"], ascending=[True, False]
+            ).head(10)
+
+            for _, r in top10_cash_pool.iterrows():
+                df_5m = fetch_5m_intraday_candles(r["Symbol"], today_str)
+                setup = check_updated_cash_5m_setup(df_5m, banner_gate_ready=True)
+                if setup:
+                    pref_bonus = 3.0 if r["PreOpen_Pref"] == 1 else 0.0
+                    pref_label = "Pre-Open T1" if r["PreOpen_Pref"] == 1 else "Regular T2"
+                    candidates.append({
+                        "Segment": "CASH_5M_PB",
+                        "Symbol": r["Symbol"],
+                        "Direction": "LONG",
+                        "Tag": f"{pref_label} | Gap +{r['Gap (%)']:.1f}% | 52W -{r['52W Drop (%)']:.1f}% | {r['6-TF Align']} | 5m PB",
+                        "Entry": setup["entry"],
+                        "Stop_Loss": setup["sl"],
+                        "Score": float(r["Chg vs Open (%)"]) + 5.0 + pref_bonus + float(r["RVOL"])
+                    })
 
     candidates = sorted(candidates, key=lambda x: x["Score"], reverse=True)
 
